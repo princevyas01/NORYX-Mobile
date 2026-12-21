@@ -360,3 +360,10 @@ M007.4 source and recovery changes committed on branch `master`: `2c33c58f54cbe6
 - Added seven new acceptance regressions (API/minSdk accept/reject, missing API, ABI match/mismatch/missing, pre-install refusal integration and timeout redaction) plus CLI ABI mismatch pre-install integration coverage; acceptance suite now 25 tests.
 - Updated M010 documentation, README and recovery/checkpoint records.
 - Verification: acceptance tests 25/25 PASS; workspace source checker 168/168 PASS. Remaining full-package checks and archive acceptance are recorded in checkpoint 031.
+
+## 2026-12-21 — RMX3853 Pre-Install Audit & Diagnostic Variant
+- Verified `app-release.apk` (SHA-256 `FC5E49E6...`, RSA-4096 v2+v3, 16 KB zipalign OK, `com.noryx.mobile`, `arm64-v8a`, `minSdk=26`, `targetSdk=35`, `compileSdk=37`).
+- Audited merged `AndroidManifest.xml`: `BIND_ACCESSIBILITY_SERVICE` is strictly on `<service android:name="com.noryx.mobile.NoryxAccessibilityService">` (never `<uses-permission>`). Saved `APK_PREINSTALL_AUDIT.md` and `merged_AndroidManifest.xml`.
+- Created isolated Gradle `buildType` `diagNoAccessibility` with `src/diagNoAccessibility/AndroidManifest.xml` (`tools:node="remove"` on `NoryxAccessibilityService` only; full source and `release` untouched).
+- Built and verified `E:\noryx\NORYX_FINAL\artifacts\app-diagnostic-no-accessibility.apk` (SHA-256 `C5E8472B...`, identical signing cert/version/permissions; manifest diff confirmed ONLY `NoryxAccessibilityService` removed).
+- Differential ADB install + full `logcat -b all -v threadtime` capture + `dumpsys device_policy` queued, waiting for user to accept USB debugging ("Always allow") on `e5faa267`.

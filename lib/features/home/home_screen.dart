@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../core/models/noryx_state.dart';
 import '../chat/chat_screen.dart';
+import '../models/models_screen.dart';
+import '../permissions/permissions_screen.dart';
 import '../../core/services/android_bridge.dart';
 import '../../core/theme/noryx_theme.dart';
 
@@ -56,6 +58,19 @@ class _HomeScreenState extends State<HomeScreen> {
             _StatusPill(label: 'MICROPHONE OFF', color: Color(0xFF83A3B8)),
             _StatusPill(label: 'LOCAL FIRST', color: NoryxTheme.cyan),
             _StatusPill(label: 'CLOUD CONSENT ONLY', color: Color(0xFF83A3B8)),
+          ]),
+          const SizedBox(height: 14),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            FilledButton.tonalIcon(
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PermissionsScreen())),
+              icon: const Icon(Icons.mic_outlined, size: 18),
+              label: const Text('Permissions'),
+            ),
+            FilledButton.tonalIcon(
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
+              icon: const Icon(Icons.download_outlined, size: 18),
+              label: const Text('Models'),
+            ),
           ]),
         ])),
         const SizedBox(height: 24),

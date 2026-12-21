@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- Isolated diagnostic build variant ONLY (-PdiagNoAccessibility=true).
+             Removes only the AccessibilityService manifest declaration while
+             preserving NoryxAccessibilityService.kt, package ID, signing, and
+             all other permissions. Never used for the full release build. -->
+        <service
+            android:name="com.noryx.mobile.NoryxAccessibilityService"
+            tools:node="remove" />
+    </application>
+</manifest>

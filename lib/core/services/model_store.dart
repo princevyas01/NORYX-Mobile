@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/noryx_state.dart';
 import '../models/kws_model_pack.dart';
+import 'gguf_inspector.dart';
 import 'runtime_journal.dart';
 
 
@@ -504,4 +505,120 @@ class ModelStore {
             !name.endsWith('.tmp') &&
             !name.endsWith('.bak');
       }).toList();
+
+  /// Explicitly user-initiated HTTPS download for a GGUF local language model.
+  ///
+  /// Streams directly to a `.part` temp file (bounded memory), verifies the
+  /// GGUF metadata header, computes SHA-256, records the file in `manifest.json`,
+  /// and atomically commits into `models/llm/`. Never runs automatically.
+  Future<ModelFileRecord> downloadGgufFromUrl({
+    required String url,
+    required String fileName,
+    int maxBytes = 4 * 1024 * 1024 * 1024,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+      throw ArgumentError('Only valid https:// download links are allowed.');
+    }
+    final safeName = safeModelFileName(fileName);
+    if (!safeName.toLowerCase().endsWith('.gguf')) {
+      throw ArgumentError('Only .gguf language model files are accepted here.');
+    }
+
+    final directory = await _roleDirectory(ModelRole.llm);
+    final destination = File(p.join(directory.path, safeName));
+    final temp = File('${destination.path}.part');
+    final backup = File('${destination.path}.bak');
+    if (await temp.exists()) await temp.delete();
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 30)
+      ..idleTimeout = const Duration(seconds: 30);
+
+    try {
+      final request = await client.getUrl(uri);
+      request.followRedirects = true;
+      request.maxRedirects = 6;
+      final response = await request.close();
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw HttpException('Download failed with HTTP ${response.statusCode}.', uri: uri);
+      }
+      final contentLength = response.contentLength;
+      if (contentLength > maxBytes) {
+        throw StateError('Remote file exceeds the ${(maxBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GiB safety limit.');
+      }
+
+      final sink = temp.openWrite();
+      var received = 0;
+      var lastReported = 0;
+      try {
+        await for (final chunk in response) {
+          if (isCancelled?.call() == true) {
+            throw StateError('Download cancelled by user.');
+          }
+          received += chunk.length;
+          if (received > maxBytes) {
+            throw StateError('Downloaded file exceeded the safety size limit.');
+          }
+          sink.add(chunk);
+          if (received - lastReported >= 512 * 1024 || received == contentLength) {
+            lastReported = received;
+            onProgress?.call(received, contentLength);
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      if (received < 24) {
+        throw const FormatException('Downloaded file is too small to be a valid GGUF model.');
+      }
+
+      // Reject HTML error pages or malformed payloads before committing.
+      final metadata = await GgufInspector.inspect(temp);
+      if (metadata.tensorCount <= 0) {
+        throw const FormatException('Downloaded GGUF contains no model tensors.');
+      }
+
+      final digest = await sha256.bind(temp.openRead()).first;
+      if (await backup.exists()) await backup.delete();
+      if (await destination.exists()) await destination.rename(backup.path);
+      try {
+        await temp.rename(destination.path);
+        if (await backup.exists()) {
+          try { await backup.delete(); } catch (_) {}
+        }
+      } catch (_) {
+        if (!await destination.exists() && await backup.exists()) {
+          await backup.rename(destination.path);
+        }
+        rethrow;
+      }
+
+      final record = ModelFileRecord(
+        name: safeName,
+        sha256: digest.toString(),
+        bytes: received,
+        path: destination.path,
+      );
+      await _writeManifest(ModelRole.llm, [record]);
+      try {
+        await RuntimeJournal.instance.record('model_downloaded', {
+          'role': 'llm',
+          'bytes': received,
+        });
+      } catch (_) {}
+      return record;
+    } catch (_) {
+      if (await temp.exists()) {
+        try { await temp.delete(); } catch (_) {}
+      }
+      rethrow;
+    } finally {
+      client.close(force: true);
+    }
+  }
 }

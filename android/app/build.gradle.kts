@@ -55,6 +55,10 @@ android {
                 signingConfigs.getByName("debug")
             }
         }
+        create("diagNoAccessibility") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+        }
     }
 }
 

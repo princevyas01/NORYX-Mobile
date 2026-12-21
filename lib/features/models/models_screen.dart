@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../core/models/gguf_metadata.dart';
 import '../../core/models/local_runtime_policy.dart';
 import '../../core/models/noryx_state.dart';
+import '../../core/models/recommended_model_catalog.dart';
 import '../../core/services/android_bridge.dart';
 import '../../core/services/gguf_inspector.dart';
 import '../../core/services/local_llm_service.dart';
@@ -32,6 +33,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
   String? _status;
   bool _savingConfig = false;
   String? _selectedModelPath;
+  final _customUrlController = TextEditingController();
+  String? _downloadingModelId;
+  bool _cancelDownload = false;
+  int _downloadReceivedBytes = 0;
+  int _downloadTotalBytes = -1;
 
   @override
   void initState() {
@@ -40,6 +46,12 @@ class _ModelsScreenState extends State<ModelsScreen> {
     _loadConfiguration();
     _loadDeviceSnapshot();
     _loadSelectedModel();
+  }
+
+  @override
+  void dispose() {
+    _customUrlController.dispose();
+    super.dispose();
   }
 
   void _refresh() {
@@ -239,6 +251,70 @@ class _ModelsScreenState extends State<ModelsScreen> {
     }
   }
 
+  Future<void> _downloadModel({
+    required String id,
+    required String label,
+    required String url,
+    required String fileName,
+  }) async {
+    if (_downloadingModelId != null || _workingPath != null) return;
+    setState(() {
+      _downloadingModelId = id;
+      _cancelDownload = false;
+      _downloadReceivedBytes = 0;
+      _downloadTotalBytes = -1;
+      _status = 'Downloading $label over HTTPS…';
+    });
+    try {
+      final record = await _store.downloadGgufFromUrl(
+        url: url,
+        fileName: fileName,
+        isCancelled: () => _cancelDownload,
+        onProgress: (received, total) {
+          if (!mounted) return;
+          setState(() {
+            _downloadReceivedBytes = received;
+            _downloadTotalBytes = total;
+          });
+        },
+      );
+      final file = File(record.path);
+      final metadata = await GgufInspector.inspect(file);
+      final config = _config ?? await LocalRuntimePreferences.instance.read();
+      var autoConnected = false;
+      if (metadata.tensorCount > 0 &&
+          metadata.contextLength != null &&
+          metadata.contextLength! >= config.contextSize &&
+          metadata.estimateKvCacheBytes(config.contextSize) != null) {
+        if (_llm.isLoaded && _llm.activePath != file.path) await _llm.unload();
+        await LocalRuntimePreferences.instance.selectModelPath(file.path);
+        autoConnected = true;
+      }
+      if (!mounted) return;
+      setState(() {
+        _metadata[file.path] = metadata;
+        if (autoConnected) {
+          _selectedModelPath = file.path;
+          _status =
+              'Downloaded, SHA-256 verified, and connected "$label" for on-demand local reasoning. Open Assistant to use it.';
+        } else {
+          _status =
+              'Downloaded and SHA-256 verified "$label". Tap "Inspect" or lower context size in Runtime settings to select it.';
+        }
+      });
+      _refresh();
+    } catch (error) {
+      if (mounted) setState(() => _status = 'Model download failed: $error');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloadingModelId = null;
+          _cancelDownload = false;
+        });
+      }
+    }
+  }
+
   String _size(int bytes) => LocalRuntimePolicy.formatBytes(bytes);
 
   Future<int> _fileSize(File file) =>
@@ -275,6 +351,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
                     _runtimeCard(config),
                     const SizedBox(height: 12),
                     _resourceCard(),
+                    const SizedBox(height: 12),
+                    _downloadCatalogCard(),
+                    const SizedBox(height: 12),
+                    _safetyBoundariesCard(),
                     if (_selectedModelPath != null) ...[
                       const SizedBox(height: 10),
                       Card(
@@ -426,6 +506,175 @@ class _ModelsScreenState extends State<ModelsScreen> {
             onChanged: _savingConfig || _workingPath != null ? null : (item) { if (item != null) onChanged(item); },
           ),
         ]),
+      );
+
+  Widget _downloadCatalogCard() {
+    final device = _device;
+    final busy = _downloadingModelId != null;
+    final progress = _downloadTotalBytes > 0
+        ? (_downloadReceivedBytes / _downloadTotalBytes).clamp(0.0, 1.0)
+        : null;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'RECOMMENDED LOCAL MODELS (IN-APP DOWNLOAD)',
+              style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Downloads run only when you tap Download (HTTPS only, never automatic). Each file is GGUF-validated, SHA-256 verified, and auto-connected for local Assistant reasoning.',
+              style: TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35),
+            ),
+            const SizedBox(height: 10),
+            for (final item in kRecommendedGgufModels)
+              Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(12)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(item.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_size(item.approxSizeBytes)} · ${item.license} · ${item.languages}',
+                      style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
+                    ),
+                    if (device != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        item.fitLabel(
+                          totalRamBytes: device.totalRamBytes,
+                          availableRamBytes: device.availableRamBytes,
+                        ),
+                        style: const TextStyle(color: NoryxTheme.cyan, fontSize: 10, fontWeight: FontWeight.w700),
+                      ),
+                    ],
+                    const SizedBox(height: 4),
+                    Text(item.summary, style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3)),
+                    const SizedBox(height: 8),
+                    if (_downloadingModelId == item.id) ...[
+                      LinearProgressIndicator(value: progress),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _downloadTotalBytes > 0
+                                  ? '${_size(_downloadReceivedBytes)} / ${_size(_downloadTotalBytes)} (${((progress ?? 0) * 100).toStringAsFixed(0)}%)'
+                                  : '${_size(_downloadReceivedBytes)} downloaded…',
+                              style: const TextStyle(fontSize: 11, color: NoryxTheme.muted),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => setState(() => _cancelDownload = true),
+                            child: const Text('Cancel'),
+                          ),
+                        ],
+                      ),
+                    ] else
+                      FilledButton.tonalIcon(
+                        onPressed: busy || _workingPath != null
+                            ? null
+                            : () => _downloadModel(
+                                  id: item.id,
+                                  label: item.name,
+                                  url: item.downloadUrl,
+                                  fileName: item.fileName,
+                                ),
+                        icon: const Icon(Icons.download_outlined, size: 16),
+                        label: const Text('Download & Connect'),
+                      ),
+                  ],
+                ),
+              ),
+            const Divider(height: 16),
+            const Text('Custom HTTPS GGUF link', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _customUrlController,
+              enabled: !busy,
+              decoration: const InputDecoration(
+                hintText: 'https://.../model.gguf',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            if (_downloadingModelId == 'custom') ...[
+              LinearProgressIndicator(value: progress),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _downloadTotalBytes > 0
+                          ? '${_size(_downloadReceivedBytes)} / ${_size(_downloadTotalBytes)}'
+                          : '${_size(_downloadReceivedBytes)} downloaded…',
+                      style: const TextStyle(fontSize: 11, color: NoryxTheme.muted),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() => _cancelDownload = true),
+                    child: const Text('Cancel'),
+                  ),
+                ],
+              ),
+            ] else
+              OutlinedButton.icon(
+                onPressed: busy || _workingPath != null
+                    ? null
+                    : () {
+                        final rawUrl = _customUrlController.text.trim();
+                        final parsed = Uri.tryParse(rawUrl);
+                        if (parsed == null || parsed.scheme != 'https' || parsed.pathSegments.isEmpty) {
+                          setState(() => _status = 'Enter a valid https:// link ending in .gguf.');
+                          return;
+                        }
+                        final name = parsed.pathSegments.last.isNotEmpty
+                            ? parsed.pathSegments.last
+                            : 'custom-model.gguf';
+                        _downloadModel(
+                          id: 'custom',
+                          label: name,
+                          url: rawUrl,
+                          fileName: name.toLowerCase().endsWith('.gguf') ? name : '$name.gguf',
+                        );
+                      },
+                icon: const Icon(Icons.link, size: 16),
+                label: const Text('Download link & Connect'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _safetyBoundariesCard() => const Card(
+        child: Padding(
+          padding: EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'LOCAL MODEL SAFETY RESTRICTIONS',
+                style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800),
+              ),
+              SizedBox(height: 6),
+              Text(
+                '• Text generation only: the local LLM cannot place calls, send SMS/emails, open apps, read contacts, or change settings.\n'
+                '• Hardware-guarded: RAM reserve and thermal checks block loading if Android is low on memory or overheating.\n'
+                '• Strict privacy: no silent Gemini cloud fallback, no background auto-downloads, and zero telemetry.\n'
+                '• GPU note: Vulkan GPU offload stays disabled (CPU-only verified) until benchmarked on your device.',
+                style: TextStyle(color: Colors.white70, fontSize: 11, height: 1.45),
+              ),
+            ],
+          ),
+        ),
       );
 
   Widget _resourceCard() {

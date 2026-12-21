@@ -124,9 +124,11 @@ class _NoryxGmailAccessScreenState extends State<NoryxGmailAccessScreen> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
 
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
+    return Scaffold(
+      appBar: AppBar(title: const Text('Gmail access (M015)')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
         Text('Gmail integration', style: theme.textTheme.headlineSmall),
         const SizedBox(height: 8),
         Text(
@@ -250,7 +252,8 @@ class _NoryxGmailAccessScreenState extends State<NoryxGmailAccessScreen> {
           'distribution may require OAuth verification and additional policy review.',
           style: theme.textTheme.bodySmall,
         ),
-      ],
+        ],
+      ),
     );
   }
 

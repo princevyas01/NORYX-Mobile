@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../models/models_screen.dart';
+
 class NoryxModelDescriptor {
   const NoryxModelDescriptor({
     required this.modelId,
@@ -165,11 +167,22 @@ class _NoryxModelManagerScreenState extends State<NoryxModelManagerScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Native model registry'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            onPressed: _loading ? null : _refresh,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
           Text('Local models', style: theme.textTheme.headlineSmall),
           const SizedBox(height: 6),
           Text(
@@ -217,12 +230,22 @@ class _NoryxModelManagerScreenState extends State<NoryxModelManagerScreen> {
           const SizedBox(height: 20),
           Text('Available reviewed models', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),
-          if (widget.catalog.isEmpty)
+          if (widget.catalog.isEmpty) ...[
             const Text(
-              'The application has not supplied a reviewed model catalog. '
-              'No model can be imported until its exact source, license, '
-              'checksum and memory estimates are registered.',
+              'No separate native catalog entries are registered here. '
+              'Use the built-in Model Manager to download recommended local '
+              'GGUF models over HTTPS, inspect hardware compatibility, or '
+              'import local model files.',
             ),
+            const SizedBox(height: 12),
+            FilledButton.tonalIcon(
+              onPressed: () => Navigator.of(context).pushReplacement(
+                MaterialPageRoute(builder: (_) => const ModelsScreen()),
+              ),
+              icon: const Icon(Icons.download_outlined),
+              label: const Text('Open Model Manager & Downloader'),
+            ),
+          ],
           ...widget.catalog.map(
             (descriptor) => Card(
               child: ListTile(
@@ -239,6 +262,7 @@ class _NoryxModelManagerScreenState extends State<NoryxModelManagerScreen> {
             ),
           ),
         ],
+        ),
       ),
     );
   }

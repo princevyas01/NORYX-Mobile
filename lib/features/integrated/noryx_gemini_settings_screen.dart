@@ -128,9 +128,11 @@ class _NoryxGeminiSettingsScreenState
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
+    return Scaffold(
+      appBar: AppBar(title: const Text('Gemini native vault')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
         Text('Gemini connection', style: theme.textTheme.headlineSmall),
         const SizedBox(height: 8),
         const Text(
@@ -197,7 +199,8 @@ class _NoryxGeminiSettingsScreenState
           const SizedBox(height: 12),
           Text(_message!, style: TextStyle(color: theme.colorScheme.primary)),
         ],
-      ],
+        ],
+      ),
     );
   }
 }
