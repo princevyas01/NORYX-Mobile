@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../../core/bridges/noryx_speaker_bridge.dart';
 import '../../core/navigation/noryx_route_observer.dart';
 import '../../core/services/android_bridge.dart';
 import '../../core/services/voice_service.dart';
@@ -273,12 +274,39 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
               ),
             ),
           ),
-          Card(
+          const Card(
             child: ListTile(
-              leading: const Icon(Icons.fingerprint),
-              title: const Text('Device authentication'),
-              subtitle: const Text('Biometric confirmation for consequential actions is not wired yet.'),
+              leading: Icon(Icons.fingerprint),
+              title: Text('Device authentication (M016)'),
+              subtitle: Text('AndroidX BiometricPrompt + Keystore auth-per-use wired via FlutterFragmentActivity in Operating Agent.'),
             ),
+          ),
+          FutureBuilder<NoryxSpeakerStatus>(
+            future: NoryxSpeakerBridge.instance.status(),
+            builder: (context, snapshot) {
+              final s = snapshot.data;
+              return Card(
+                child: ListTile(
+                  leading: const Icon(Icons.lock_person_outlined),
+                  title: const Text('Encrypted speaker store (M011)'),
+                  subtitle: Text(
+                    s == null
+                        ? (snapshot.hasError ? 'Native store unavailable: ${snapshot.error}' : 'Checking encrypted store…')
+                        : 'Store ready · ${s.profileCount} profile(s) · ${s.encryption}\nEmbedding engine: ${s.embeddingEngineAttached ? "attached" : "awaiting validated model"} · Auth privilege: NONE',
+                  ),
+                  trailing: (s?.profileCount ?? 0) > 0
+                      ? IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          tooltip: 'Delete all speaker profiles',
+                          onPressed: () async {
+                            await NoryxSpeakerBridge.instance.deleteAllProfiles();
+                            if (mounted) setState(() {});
+                          },
+                        )
+                      : null,
+                ),
+              );
+            },
           ),
           Card(
             child: ListTile(

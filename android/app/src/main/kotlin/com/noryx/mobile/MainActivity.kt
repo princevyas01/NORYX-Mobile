@@ -16,19 +16,42 @@ import android.os.StatFs
 import android.provider.ContactsContract
 import android.provider.Settings
 import androidx.core.content.ContextCompat
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.EventChannel
+import com.noryx.mobile.actions.AndroidActionRouter
+import com.noryx.mobile.actions.NoryxActionBridge
+import com.noryx.mobile.actions.NoryxActionBridgeHooks
+import com.noryx.mobile.cloud.GmailRestClient
+import com.noryx.mobile.cloud.NoryxGeminiBridge
+import com.noryx.mobile.cloud.NoryxGmailAuthRegistry
+import com.noryx.mobile.cloud.NoryxGmailBridge
+import com.noryx.mobile.database.LocalWorkspaceDatabase
+import com.noryx.mobile.database.NoryxLocalDataBridge
+import com.noryx.mobile.reminders.ReminderScheduler as WorkspaceReminderScheduler
+import com.noryx.mobile.resource.GgufHeaderValidator
+import com.noryx.mobile.resource.ModelLeaseRegistry
+import com.noryx.mobile.resource.NoryxModelManagerBridge
+import com.noryx.mobile.resource.NoryxModelManagerHooks
+import com.noryx.mobile.speaker.NoryxSpeakerBridge
+import com.noryx.mobile.voice.NoryxVoiceBridge
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     private val channelName = "com.noryx.mobile/native"
     private val voiceAudioChannelName = "com.noryx.mobile/voice_audio"
     @Volatile private var activityResumed = false
 
+    private val allowedLaunchPackages = setOf(
+        "com.whatsapp", "com.google.android.youtube", "com.android.chrome", "com.google.android.gm",
+        "com.google.android.apps.maps", "com.google.android.apps.photos", "com.google.android.dialer",
+        "com.google.android.apps.messaging"
+    )
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        registerIntegratedBridges(flutterEngine)
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, voiceAudioChannelName).setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 VoiceAudioStream.attach(events)
@@ -304,5 +327,30 @@ class MainActivity : FlutterActivity() {
             VoiceCaptureService.clearStartRequest(captureId)
             result.error("VOICE_SERVICE_START_FAILED", error.message, null)
         }
+    }
+
+    private fun registerIntegratedBridges(flutterEngine: FlutterEngine) {
+        NoryxModelManagerHooks.ggufImportValidator = GgufHeaderValidator
+        NoryxModelManagerHooks.removalGuard = ModelLeaseRegistry
+        NoryxActionBridgeHooks.routerFactory = { ctx ->
+            val workspaceDb = LocalWorkspaceDatabase(ctx)
+            val gmailClient = NoryxGmailAuthRegistry.provider?.let { GmailRestClient(it) }
+            AndroidActionRouter(
+                context = ctx,
+                database = workspaceDb,
+                reminderScheduler = WorkspaceReminderScheduler(ctx, workspaceDb),
+                allowedPackages = allowedLaunchPackages,
+                gmailClient = gmailClient,
+            )
+        }
+
+        val plugins = flutterEngine.plugins
+        if (!plugins.has(NoryxSpeakerBridge::class.java)) plugins.add(NoryxSpeakerBridge())
+        if (!plugins.has(NoryxVoiceBridge::class.java)) plugins.add(NoryxVoiceBridge())
+        if (!plugins.has(NoryxModelManagerBridge::class.java)) plugins.add(NoryxModelManagerBridge())
+        if (!plugins.has(NoryxLocalDataBridge::class.java)) plugins.add(NoryxLocalDataBridge())
+        if (!plugins.has(NoryxGeminiBridge::class.java)) plugins.add(NoryxGeminiBridge())
+        if (!plugins.has(NoryxGmailBridge::class.java)) plugins.add(NoryxGmailBridge())
+        if (!plugins.has(NoryxActionBridge::class.java)) plugins.add(NoryxActionBridge())
     }
 }
