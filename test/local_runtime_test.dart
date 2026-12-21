@@ -22,7 +22,7 @@ void main() {
 
     test('extracts model identity and architecture parameters without reading tensors', () async {
       final file = File('${temp.path}/fixture.gguf');
-      await file.writeAsBytes(_ggufFixture());
+      await file.writeAsBytes(_ggufFixture(includeDeclaredIdentity: true));
 
       final model = await GgufInspector.inspect(file);
 
@@ -558,7 +558,7 @@ void main() {
       );
       expect(
         LocalRuntimePolicy.liveInterruptionReason(_device(availableRam: 512 * bytesPerMiB)),
-        contains('safety floor'),
+        contains('system reserve'),
       );
       expect(
         LocalRuntimePolicy.liveInterruptionReason(_device(availableRam: bytesPerGiB)),

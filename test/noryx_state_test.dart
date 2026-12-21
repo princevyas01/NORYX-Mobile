@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -708,16 +709,13 @@ void main() {
       final service = GeminiService(
         secureStore: credentials,
         replayRegistry: GeminiConsentReplayRegistry(),
-        client: MockClient((request) async {
+        client: _ChunkedGeminiClient((request) async {
           captured.add(request);
-          if (request.method == 'GET') {
-            return http.Response(
-              '{"models":[{"name":"models/gemini-test","supportedGenerationMethods":["generateContent"]}]}',
-              200,
-            );
-          }
-          return http.Response(
-            '{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}',
+          final body = request.method == 'GET'
+              ? '{"models":[{"name":"models/gemini-test","supportedGenerationMethods":["generateContent"]}]}'
+              : '{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}';
+          return http.StreamedResponse(
+            Stream<List<int>>.value(utf8.encode(body)),
             200,
           );
         }),

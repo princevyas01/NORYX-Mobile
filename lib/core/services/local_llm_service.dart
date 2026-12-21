@@ -372,7 +372,7 @@ class LocalLlmService {
           // Close the periodic monitor and await any check it already started.
           // Then do one final, bounded device read so a very short generation
           // cannot complete between timer ticks without a post-run safety check.
-          resourceMonitor?.cancel();
+          resourceMonitor.cancel();
           final pendingResourceCheck = resourceCheckTask;
           if (pendingResourceCheck != null) await pendingResourceCheck;
           final finalDevice = await AndroidBridge()

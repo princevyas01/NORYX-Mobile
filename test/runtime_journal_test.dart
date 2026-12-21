@@ -131,7 +131,7 @@ void main() {
           .map((line) => jsonDecode(line) as Map<String, dynamic>)
           .toList();
       expect(records.last['event'], 'startup');
-      expect(records.any((record) => record['index'] == 39), isTrue);
+      expect(records.any((record) => (record['details'] as Map?)?['index'] == 39), isTrue);
     });
 
     test(

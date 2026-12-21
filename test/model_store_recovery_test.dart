@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:noryx_mobile/core/services/model_store.dart';
 
 void main() {
@@ -31,7 +32,7 @@ void main() {
       final pack = await ModelStore(supportDirectory: support).inspectKwsPack();
 
       expect(pack, isNotNull);
-      expect(pack!.directory, active.absolute.path);
+      expect(p.normalize(pack!.directory), p.normalize(active.absolute.path));
       expect(pack.encoder, endsWith('encoder-epoch-13-avg-2-chunk-16-left-64.onnx'));
       expect(await File(pack.encoder).exists(), isTrue);
       expect(await backup.exists(), isFalse);
@@ -55,7 +56,7 @@ void main() {
       expect(pack, isNotNull);
       expect(pack!.encoder, endsWith('encoder-epoch-14-avg-2-chunk-16-left-64.onnx'));
       expect(await File(activeFile.path).exists(), isFalse);
-      expect(await Directory(active.path).exists(), isTrue);
+      expect(await Directory(activeFile.path).exists(), isTrue);
       expect(await backup.exists(), isFalse);
       expect(
         root.listSync(followLinks: false).any(

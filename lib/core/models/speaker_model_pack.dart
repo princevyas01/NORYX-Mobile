@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:path/path.dart' as p;
 
 /// A single, checksum-verified ONNX speaker-embedding model.
@@ -66,7 +66,7 @@ class SpeakerModelPack {
     if (stat.size != expectedBytes || stat.size <= 0 || stat.size > maxModelBytes) {
       throw const FormatException('Speaker model size does not match its manifest.');
     }
-    final digest = await sha256.bind(file.openRead()).first;
+    final digest = await crypto.sha256.bind(file.openRead()).first;
     if (digest.toString() != expectedHash) {
       throw const FormatException('Speaker model SHA-256 verification failed.');
     }

@@ -88,7 +88,7 @@ class GgufInspector {
         _validateCapturedType(key, type);
         final value = await _readValue(input, type, length, capture: capture);
         if (capture) values[key] = value;
-        if (input.position > _maxHeaderBytes) {
+        if (await input.position() > _maxHeaderBytes) {
           throw const FormatException('GGUF metadata header exceeds the 64 MiB inspection limit.');
         }
       }
@@ -243,23 +243,25 @@ class GgufInspector {
     required int fileLength,
   }) async {
     if (length < 0 || length > _maxHeaderBytes) throw const FormatException('Invalid GGUF header field length.');
-    if (input.position + length > _maxHeaderBytes) {
+    final pos = await input.position();
+    if (pos + length > _maxHeaderBytes) {
       throw const FormatException('GGUF metadata header exceeds the 64 MiB inspection limit.');
     }
-    if (input.position + length > fileLength) throw const FormatException('Unexpected end of GGUF file.');
+    if (pos + length > fileLength) throw const FormatException('Unexpected end of GGUF file.');
     final bytes = await input.read(length);
     if (bytes.length != length) throw const FormatException('Unexpected end of GGUF file.');
     return bytes;
   }
 
   static Future<void> _skip(RandomAccessFile input, int bytes, int fileLength) async {
-    if (bytes < 0 || input.position + bytes > fileLength) {
+    final pos = await input.position();
+    if (bytes < 0 || pos + bytes > fileLength) {
       throw const FormatException('GGUF metadata points beyond the end of the file.');
     }
-    if (input.position + bytes > _maxHeaderBytes) {
+    if (pos + bytes > _maxHeaderBytes) {
       throw const FormatException('GGUF metadata header exceeds the 64 MiB inspection limit.');
     }
-    await input.setPosition(input.position + bytes);
+    await input.setPosition(pos + bytes);
   }
 
   static Future<int> _readU32(RandomAccessFile input, int fileLength) async {

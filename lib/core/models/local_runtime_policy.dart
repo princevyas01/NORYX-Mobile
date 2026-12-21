@@ -158,7 +158,7 @@ class LocalRuntimePolicy {
       device.memoryThresholdBytes,
     ].reduce((left, right) => left > right ? left : right);
     if (device.availableRamBytes < requiredReserve) {
-      return 'Available system RAM fell below NORYX's required system reserve during inference.';
+      return 'Available system RAM fell below NORYX\'s required system reserve during inference.';
     }
     return null;
   }

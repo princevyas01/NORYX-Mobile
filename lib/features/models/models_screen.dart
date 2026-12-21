@@ -404,7 +404,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
             ),
             if (_savingConfig) const LinearProgressIndicator(minHeight: 2),
             const SizedBox(height: 8),
-            Text('Vulkan offload is intentionally disabled for this milestone. Pub.dev's 0.2.6 changelog states that GGML_VULKAN is compiled into its native library and adds GPU detection. That is publisher documentation, not an independent audit of the resolved archive/.so or proof that this handset has a stable or faster Vulkan path. The publisher is marked unverified. Inspect the exact resolved archive, ABI-specific native libraries and symbols, then benchmark this handset for correctness, RAM, throughput, thermal behavior and battery before enabling GPU layers. Current GGUF metadata and memory estimates are advisory, not a benchmark or compatibility guarantee.', style: TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
+            Text('Vulkan offload is intentionally disabled for this milestone. Pub.dev\'s 0.2.6 changelog states that GGML_VULKAN is compiled into its native library and adds GPU detection. That is publisher documentation, not an independent audit of the resolved archive/.so or proof that this handset has a stable or faster Vulkan path. The publisher is marked unverified. Inspect the exact resolved archive, ABI-specific native libraries and symbols, then benchmark this handset for correctness, RAM, throughput, thermal behavior and battery before enabling GPU layers. Current GGUF metadata and memory estimates are advisory, not a benchmark or compatibility guarantee.', style: TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
           ]),
         ),
       );
