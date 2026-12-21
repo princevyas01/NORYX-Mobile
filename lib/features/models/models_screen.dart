@@ -700,6 +700,13 @@ class _ModelsScreenState extends State<ModelsScreen> {
           _ReportLine('Battery', device.batteryPercent < 0 ? 'Unavailable' : '${device.batteryPercent}%'),
           _ReportLine('Android low-memory flag', device.lowMemory ? 'ACTIVE' : 'Not active'),
           _ReportLine('Thermal state', device.thermalStatus ?? 'Not exposed'),
+          _ReportLine('OpenGL ES', device.glEsVersion ?? 'Not reported'),
+          _ReportLine(
+            'GPU Vulkan support',
+            device.vulkanHardwareLevel != null
+                ? 'Level ${device.vulkanHardwareLevel}${device.vulkanCompute ? " + compute" : ""} (libggml-vulkan not bundled; CPU-only)'
+                : 'Not reported (CPU-only)',
+          ),
         ]),
       ),
     );

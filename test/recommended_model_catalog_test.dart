@@ -18,17 +18,22 @@ void main() {
       }
     });
 
-    test('computes accurate fit badges for realme RMX3853 (~7.1 GiB RAM, 2.7 GiB free)', () {
+    test('computes accurate fit badges for realme RMX3853 (~7.1 GiB RAM)', () {
       final total = (7.13 * 1024 * 1024 * 1024).round();
-      final free = (2.69 * 1024 * 1024 * 1024).round();
+      final busyFree = (2.69 * 1024 * 1024 * 1024).round();
+      final idleFree = (3.80 * 1024 * 1024 * 1024).round();
 
-      final q15 = kRecommendedGgufModels.firstWhere((m) => m.id == 'qwen2.5-1.5b-q4km');
       final q05 = kRecommendedGgufModels.firstWhere((m) => m.id == 'qwen2.5-0.5b-q4km');
+      final q15 = kRecommendedGgufModels.firstWhere((m) => m.id == 'qwen2.5-1.5b-q4km');
       final q30 = kRecommendedGgufModels.firstWhere((m) => m.id == 'qwen2.5-3b-q4km');
 
-      expect(q15.fitLabel(totalRamBytes: total, availableRamBytes: free), contains('Best fit'));
-      expect(q05.fitLabel(totalRamBytes: total, availableRamBytes: free), contains('Ultra-light'));
-      expect(q30.fitLabel(totalRamBytes: total, availableRamBytes: free), contains('High RAM'));
+      // With ~2.7 GiB free (apps open): 0.5B fits immediately; 1.5B & 3B ask to free RAM.
+      expect(q05.fitLabel(totalRamBytes: total, availableRamBytes: busyFree), contains('Ultra-light'));
+      expect(q15.fitLabel(totalRamBytes: total, availableRamBytes: busyFree), contains('Needs ~'));
+      expect(q30.fitLabel(totalRamBytes: total, availableRamBytes: busyFree), contains('Needs ~'));
+
+      // With ~3.8 GiB free (apps closed): 1.5B shows Best quality fit.
+      expect(q15.fitLabel(totalRamBytes: total, availableRamBytes: idleFree), contains('Best quality fit'));
     });
   });
 

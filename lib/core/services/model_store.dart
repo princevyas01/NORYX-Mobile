@@ -538,12 +538,37 @@ class ModelStore {
       ..idleTimeout = const Duration(seconds: 30);
 
     try {
-      final request = await client.getUrl(uri);
-      request.followRedirects = true;
-      request.maxRedirects = 6;
-      final response = await request.close();
+      var currentUri = uri;
+      HttpClientResponse? response;
+      for (var hop = 0; hop <= 6; hop++) {
+        final request = await client.getUrl(currentUri);
+        request.followRedirects = false;
+        final res = await request.close();
+        if (res.isRedirect && res.headers.value(HttpHeaders.locationHeader) != null) {
+          await res.drain<void>();
+          if (hop == 6) {
+            throw const HttpException('Too many HTTPS redirects during model download.');
+          }
+          final loc = res.headers.value(HttpHeaders.locationHeader)!;
+          final nextUri = currentUri.resolve(loc);
+          if (nextUri.scheme != 'https' || nextUri.host.isEmpty) {
+            throw HttpException('Refused insecure redirect to ${nextUri.scheme}://', uri: nextUri);
+          }
+          currentUri = nextUri;
+          continue;
+        }
+        response = res;
+        break;
+      }
+      if (response == null) {
+        throw HttpException('Download returned no HTTP response.', uri: currentUri);
+      }
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException('Download failed with HTTP ${response.statusCode}.', uri: uri);
+        throw HttpException('Download failed with HTTP ${response.statusCode}.', uri: currentUri);
+      }
+      final contentType = response.headers.contentType?.mimeType.toLowerCase() ?? '';
+      if (contentType == 'text/html') {
+        throw const FormatException('Download URL returned an HTML webpage instead of a GGUF file.');
       }
       final contentLength = response.contentLength;
       if (contentLength > maxBytes) {

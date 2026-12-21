@@ -124,6 +124,11 @@ class MainActivity : FlutterFragmentActivity() {
                 else -> "unknown"
             }
         } else null
+        val glEsVersion = activityManager.deviceConfigurationInfo.glEsVersion
+        val vulkanLevel = packageManager.systemAvailableFeatures
+            .firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL }
+            ?.version
+        val vulkanCompute = packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_COMPUTE)
         return mapOf(
             "model" to Build.MODEL,
             "manufacturer" to Build.MANUFACTURER,
@@ -139,7 +144,10 @@ class MainActivity : FlutterFragmentActivity() {
             "is64BitProcess" to android.os.Process.is64Bit(),
             "freeStorageBytes" to stat.availableBytes,
             "batteryPercent" to battery,
-            "thermalStatus" to thermal
+            "thermalStatus" to thermal,
+            "glEsVersion" to glEsVersion,
+            "vulkanHardwareLevel" to vulkanLevel,
+            "vulkanCompute" to vulkanCompute
         )
     }
 

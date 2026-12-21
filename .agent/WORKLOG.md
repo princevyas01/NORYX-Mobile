@@ -367,3 +367,12 @@ M007.4 source and recovery changes committed on branch `master`: `2c33c58f54cbe6
 - Created isolated Gradle `buildType` `diagNoAccessibility` with `src/diagNoAccessibility/AndroidManifest.xml` (`tools:node="remove"` on `NoryxAccessibilityService` only; full source and `release` untouched).
 - Built and verified `E:\noryx\NORYX_FINAL\artifacts\app-diagnostic-no-accessibility.apk` (SHA-256 `C5E8472B...`, identical signing cert/version/permissions; manifest diff confirmed ONLY `NoryxAccessibilityService` removed).
 - Differential ADB install + full `logcat -b all -v threadtime` capture + `dumpsys device_policy` queued, waiting for user to accept USB debugging ("Always allow") on `e5faa267`.
+
+## 2026-12-21 (Late) — GPU Telemetry, HTTPS Redirect Hardening & v2 Rebuild
+- Verified live `rmx3853_v2_home.png` screenshot (`ef9dc04` installed on RMX3853, `COLD` launch `664 ms`, `Permissions` and `Models` buttons visible, zero crashes).
+- Audited all `lib/features/` screens for `Scaffold` wrappers (only tab bodies `home_screen.dart` and `chat_screen.dart` omit one, as expected inside `NoryxShell`).
+- Updated `recommended_model_catalog.dart` so `Qwen2.5 0.5B` is ordered first and `fitLabel()` mirrors `LocalRuntimePolicy`'s 20% (min 1.25 GiB) system reserve.
+- Hardened `ModelStore.downloadGgufFromUrl()` to manually follow up to 6 redirects, rejecting any non-HTTPS redirect and rejecting `text/html` error pages before committing.
+- Exposed public Android OpenGL ES version, Vulkan hardware level, and Vulkan compute flag in `MainActivity.kt`, `DeviceSnapshot`, and `ModelsScreen._resourceCard()`. Disclosed that `libggml-vulkan.so` is not bundled in `llama_flutter_android 0.2.6` (CPU-only).
+- Passed `flutter analyze` (0 errors, 0 warnings, 25 info lints) and `flutter test` (`164/164`).
+- Rebuilt and verified both `app-release.apk` (`E74888B4...`) and `app-diagnostic-no-accessibility.apk` (`DDEEA5EE...`), RSA-4096 v2+v3 signed, 16 KB `zipalign` OK.

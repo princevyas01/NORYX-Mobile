@@ -30,6 +30,9 @@ class DeviceSnapshot {
     this.lowMemory = false,
     this.memoryThresholdBytes = 0,
     this.is64BitProcess = false,
+    this.glEsVersion,
+    this.vulkanHardwareLevel,
+    this.vulkanCompute = false,
   });
 
   final String model;
@@ -49,6 +52,9 @@ class DeviceSnapshot {
   final bool lowMemory;
   final int memoryThresholdBytes;
   final bool is64BitProcess;
+  final String? glEsVersion;
+  final int? vulkanHardwareLevel;
+  final bool vulkanCompute;
 
   factory DeviceSnapshot.fromMap(Map<dynamic, dynamic> map) => DeviceSnapshot(
         model: '${map['model'] ?? 'Unknown'}',
@@ -66,6 +72,9 @@ class DeviceSnapshot {
         lowMemory: map['lowMemory'] == true,
         memoryThresholdBytes: (map['memoryThresholdBytes'] as num?)?.toInt() ?? 0,
         is64BitProcess: map['is64BitProcess'] == true,
+        glEsVersion: map['glEsVersion']?.toString(),
+        vulkanHardwareLevel: (map['vulkanHardwareLevel'] as num?)?.toInt(),
+        vulkanCompute: map['vulkanCompute'] == true,
       );
 }
 
