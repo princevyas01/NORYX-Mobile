@@ -1,0 +1,24 @@
+# Checkpoint 005: milestone 002 source changes, pre-commit
+
+- Project: NORYX Mobile (`com.noryx.mobile`).
+- Date: 2026-12-19.
+- Branch: `main`.
+- Starting commit: `45170d2740b027d4dfc7e3fd53fdeae0105cd38d`.
+- Current stage: milestone 002 source hardening; source edits complete, documentation and commit pending.
+- Last executed static check: `python tooling/verify_workspace.py` passed 23/23 after the final cloud-client and cleartext-traffic checks were added.
+- Additional checks: `git diff --check`, `sh -n android/gradlew`, YAML parse and JSON parse passed.
+- Changed source areas:
+  - `secure_store.dart`: introduced injectable Gemini credential-store contract and opt-in flag persisted in secure storage; false unless explicitly saved as true.
+  - `gemini_service.dart`: injectable credential storage for tests; disable gate checked before API validation and generation network dispatch; remove-key disables integration before deleting credentials.
+  - `settings_screen.dart`: explicit optional integration toggle and separate validation consent are implemented (screen source already changed in the prior working session before this checkpoint).
+  - `chat_screen.dart`: checks integration enablement before asking; preflight failures are surfaced instead of escaping async callbacks; exact task consent remains separate.
+  - `model_store.dart`: safe leaf-name validation, metadata/temp-file name rejection, collision-safe staging, rollback cleanup and manifest backup handling.
+  - `test/noryx_state_test.dart`: 12 tests defined for disabled network gate, validation endpoint, exact task payload, replay rejection, disable-before-dispatch, expiry, unsafe stored model IDs and filename safety.
+  - `tooling/verify_workspace.py`: expanded dependency-free checks to 21 assertions.
+- Verification limitations:
+  - Flutter, Dart, Android SDK, Gradle, ADB and PowerShell are unavailable here.
+  - Unit tests were added but NOT EXECUTED.
+  - `flutter pub get`, `dart format`, `flutter analyze`, `flutter test`, APK build and physical device tests remain NOT RUN.
+  - No APK exists and no physical handset is connected.
+- Exact next actions: finish state documentation; rerun static checks; commit source milestone; create checkpoint 006 after commit; package a new source ZIP and SHA-256; verify ZIP integrity.
+- Rollback: revert the milestone 002 code commit. Do not reset or rewrite the earlier Git history.

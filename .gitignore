@@ -1,0 +1,25 @@
+.dart_tool/
+.packages
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+.idea/
+.vscode/
+*.iml
+local.properties
+android/local.properties
+android/.gradle/
+android/app/debug/
+android/app/profile/
+android/app/release/
+*.jks
+*.keystore
+.env
+# Local test/device artifacts, APKs and reports must not enter source commits.
+test-artifacts/
+*.apk
+*.aab
+
+__pycache__/
+*.py[cod]

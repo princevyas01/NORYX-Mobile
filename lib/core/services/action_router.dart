@@ -1,0 +1,477 @@
+import 'package:flutter/services.dart';
+
+import '../models/noryx_state.dart';
+import '../storage/noryx_database.dart';
+import 'action_security_service.dart';
+import 'android_bridge.dart';
+import 'runtime_journal.dart';
+
+typedef ActionAuditWriter = Future<void> Function(
+  String event,
+  Map<String, Object?> details,
+);
+
+class ActionResult {
+  const ActionResult({
+    required this.message,
+    this.handled = true,
+    this.requiresCallConfirmation = false,
+    this.contacts = const [],
+    this.callConfirmation,
+    this.data,
+  });
+
+  final String message;
+  final bool handled;
+  final bool requiresCallConfirmation;
+  final List<ContactMatch> contacts;
+  final PendingCallConfirmation? callConfirmation;
+  final Object? data;
+}
+
+class ActionRouter {
+  ActionRouter({
+    AndroidBridge? bridge,
+    ActionSecurityService? security,
+    ActionAuditWriter? auditWriter,
+  })  : _bridge = bridge ?? AndroidBridge(),
+        _security = security ?? ActionSecurityService(),
+        _auditWriter = auditWriter ?? _writeAudit;
+
+  final AndroidBridge _bridge;
+  final ActionSecurityService _security;
+  final ActionAuditWriter _auditWriter;
+
+  static const _apps = <String, String>{
+    'whatsapp': 'com.whatsapp',
+    'youtube': 'com.google.android.youtube',
+    'chrome': 'com.android.chrome',
+    'gmail': 'com.google.android.gm',
+    'maps': 'com.google.android.apps.maps',
+    'google maps': 'com.google.android.apps.maps',
+    'photos': 'com.google.android.apps.photos',
+    'gallery': 'com.google.android.apps.photos',
+    'messages': 'com.google.android.apps.messaging',
+    'phone': 'com.google.android.dialer',
+    'settings': 'android.settings.SETTINGS',
+  };
+
+  static Future<void> _writeAudit(
+    String event,
+    Map<String, Object?> details,
+  ) => RuntimeJournal.instance.recordRequired(event, details);
+
+  /// Policy decisions are durably logged without command text, contact names,
+  /// phone numbers, email content or screen contents. A journal failure blocks
+  /// the action instead of silently bypassing the audit boundary.
+  Future<void> _recordDenied(
+    ActionPrincipal principal,
+    ActionCapability capability,
+  ) => _auditWriter('action_denied', {
+        'principal': principal.name,
+        'capability': capability.name,
+      });
+
+  Future<void> _authorize(
+    ActionPrincipal principal,
+    ActionCapability capability,
+  ) async {
+    try {
+      _security.requireAllowed(
+        principal: principal,
+        capability: capability,
+      );
+    } on ActionSecurityException {
+      await _recordDenied(principal, capability);
+      rethrow;
+    }
+
+    // This required write completes before any local/native side effect.
+    await _auditWriter('action_authorized', {
+      'principal': principal.name,
+      'capability': capability.name,
+    });
+  }
+
+  Future<void> _handoff(
+    ActionPrincipal principal,
+    ActionCapability capability,
+    Future<void> Function() operation,
+  ) async {
+    try {
+      await operation();
+    } catch (error) {
+      await _recordOutcomeFailure(principal, capability, error);
+      rethrow;
+    }
+    await _recordOutcomeSuccess(principal, capability);
+  }
+
+  Future<T> _perform<T>(
+    ActionPrincipal principal,
+    ActionCapability capability,
+    Future<T> Function() operation,
+  ) async {
+    late final T result;
+    try {
+      result = await operation();
+    } catch (error) {
+      await _recordOutcomeFailure(principal, capability, error);
+      rethrow;
+    }
+    await _recordOutcomeSuccess(principal, capability);
+    return result;
+  }
+
+  Future<void> _recordOutcomeFailure(
+    ActionPrincipal principal,
+    ActionCapability capability,
+    Object error,
+  ) async {
+    try {
+      await _auditWriter('action_handoff_failed', {
+        'principal': principal.name,
+        'capability': capability.name,
+        'errorType': error.runtimeType.toString(),
+      });
+    } catch (_) {
+      // Keep the original operation error if the outcome log also fails.
+    }
+  }
+
+  Future<void> _recordOutcomeSuccess(
+    ActionPrincipal principal,
+    ActionCapability capability,
+  ) async {
+    try {
+      await _auditWriter('action_handoff_succeeded', {
+        'principal': principal.name,
+        'capability': capability.name,
+      });
+    } catch (_) {
+      // The operation has completed; it cannot be rolled back by a log error.
+    }
+  }
+
+  Future<ActionResult> execute(
+    String raw, {
+    required ActionPrincipal principal,
+  }) async {
+    final command = raw.trim();
+    if (command.isEmpty) {
+      return const ActionResult(message: 'Enter a command.');
+    }
+    final lower = command.toLowerCase();
+
+    final open = RegExp(
+      r'^(?:open|launch|start)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(command);
+    if (open != null) {
+      final target = open.group(1)!.trim().toLowerCase();
+      final package = _apps[target];
+      if (package == null) {
+        return ActionResult(
+          message:
+              'App "$target" is not in the current safe launch allowlist. Add a reviewed package mapping before launch.',
+        );
+      }
+
+      await _authorize(principal, ActionCapability.launchAllowlistedApp);
+      if (package == 'android.settings.SETTINGS') {
+        await _handoff(
+          principal,
+          ActionCapability.launchAllowlistedApp,
+          () => _bridge.openSettings('general'),
+        );
+      } else {
+        await _handoff(
+          principal,
+          ActionCapability.launchAllowlistedApp,
+          () => _bridge.launchApp(package),
+        );
+      }
+      return ActionResult(message: 'Opened $target.');
+    }
+
+    final noteCreate = RegExp(
+      r'^(?:create|add|save)\s+(?:a\s+)?note(?:\s+(?:about|that|called|titled))?\s*(.*)$',
+      caseSensitive: false,
+    ).firstMatch(command);
+    final remember = RegExp(
+      r'^remember\s+that\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(command);
+    if (noteCreate != null || remember != null) {
+      final noteBody = (remember?.group(1) ?? noteCreate?.group(1) ?? '').trim();
+      if (noteBody.isEmpty) {
+        return const ActionResult(
+          message:
+              'Open Notes to create an empty draft, or say “create a note about …” with the note content.',
+        );
+      }
+
+      await _authorize(principal, ActionCapability.createLocalNote);
+      final title = noteBody.length <= 48
+          ? noteBody
+          : '${noteBody.substring(0, 45)}…';
+      await _handoff(
+        principal,
+        ActionCapability.createLocalNote,
+        () => NoryxDatabase.instance.saveNote(
+          title: title,
+          body: noteBody,
+        ),
+      );
+      return const ActionResult(
+        message: 'Saved locally in Notes. No cloud request was made.',
+      );
+    }
+
+    final noteSearch = RegExp(
+      r'^(?:find|search|show)\s+(?:my\s+)?notes?(?:\s+(?:for|about|containing))?\s*(.*)$',
+      caseSensitive: false,
+    ).firstMatch(command);
+    if (noteSearch != null) {
+      await _authorize(principal, ActionCapability.searchLocalNotes);
+      final query = noteSearch.group(1)?.trim() ?? '';
+      final rows = await _perform(
+        principal,
+        ActionCapability.searchLocalNotes,
+        () => NoryxDatabase.instance.searchNotes(query),
+      );
+      if (rows.isEmpty) {
+        return const ActionResult(message: 'No matching local notes found.');
+      }
+      final summary = rows
+          .take(8)
+          .map((row) => '• ${row['title']}\n${row['body']}')
+          .join('\n\n');
+      return ActionResult(
+        message: 'Found ${rows.length} local note(s):\n$summary',
+      );
+    }
+
+    if (lower == 'battery' ||
+        lower.contains('battery status') ||
+        lower.contains('check my battery')) {
+      await _authorize(principal, ActionCapability.readDeviceDiagnostics);
+      final device = await _perform(
+        principal,
+        ActionCapability.readDeviceDiagnostics,
+        _bridge.getDeviceInfo,
+      );
+      final battery = device.batteryPercent < 0
+          ? 'Battery percentage unavailable'
+          : 'Battery: ${device.batteryPercent}%';
+      return ActionResult(
+        message: '$battery. Device: ${device.manufacturer} ${device.model}.',
+        data: device,
+      );
+    }
+
+    if (lower == 'read the screen' ||
+        lower == 'read screen' ||
+        lower == 'summarize screen') {
+      await _authorize(principal, ActionCapability.readAccessibleScreen);
+      try {
+        final text = await _perform(
+          principal,
+          ActionCapability.readAccessibleScreen,
+          _bridge.readScreenText,
+        );
+        return ActionResult(
+          message: text.isEmpty
+              ? 'No readable text was exposed by the current screen. Check whether NORYX Accessibility is enabled.'
+              : text,
+        );
+      } on PlatformException catch (error) {
+        return ActionResult(
+          message: error.message ??
+              'Enable NORYX Accessibility in Android Settings first.',
+        );
+      }
+    }
+
+    final call = RegExp(
+      r'^(?:call|phone)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(command);
+    if (call != null) {
+      await _authorize(principal, ActionCapability.requestPhoneDialer);
+      final query = call.group(1)!.trim();
+      if (query.isEmpty ||
+          query.length > ActionSecurityService.maximumQueryCharacters) {
+        await _recordDenied(principal, ActionCapability.requestPhoneDialer);
+        return const ActionResult(
+          message: 'Call request is empty or too long. No dialer was opened.',
+        );
+      }
+
+      List<ContactMatch> candidates;
+      if (RegExp(r'^\+?[0-9][0-9\s().-]{5,}$').hasMatch(query)) {
+        final digits = query.replaceAll(RegExp(r'[^0-9]'), '');
+        if (digits.length < 6 || digits.length > 15) {
+          await _recordDenied(principal, ActionCapability.requestPhoneDialer);
+          return const ActionResult(
+            message:
+                'The requested phone number must contain between 6 and 15 digits. No dialer was opened.',
+          );
+        }
+        candidates = [
+          ContactMatch(
+            id: 'number',
+            name: query,
+            number: query.startsWith('+') ? '+$digits' : digits,
+          ),
+        ];
+      } else {
+        try {
+          candidates = await _bridge.resolveContacts(query);
+        } on PlatformException catch (error) {
+          await _recordOutcomeFailure(
+            principal,
+            ActionCapability.requestPhoneDialer,
+            error,
+          );
+          return ActionResult(
+            message: error.message ?? 'Contact access was not available.',
+          );
+        }
+        if (candidates.isEmpty) {
+          return ActionResult(message: 'No contact match found for "$query".');
+        }
+      }
+
+      try {
+        final confirmation = _security.createCallConfirmation(
+          principal: principal,
+          query: query,
+          candidates: candidates,
+        );
+        try {
+          await _auditWriter('call_confirmation_issued', {
+            'principal': principal.name,
+            'capability': ActionCapability.requestPhoneDialer.name,
+            'candidateCount': confirmation.contacts.length,
+            'expiresInSeconds':
+                ActionSecurityService.confirmationLifetime.inSeconds,
+          });
+        } catch (_) {
+          _security.cancelCallConfirmation(
+            principal: principal,
+            request: confirmation,
+          );
+          rethrow;
+        }
+        return ActionResult(
+          message:
+              'Resolved ${confirmation.contacts.length} eligible phone number(s). Select the exact target and confirm within two minutes. NORYX will open ACTION_DIAL only.',
+          requiresCallConfirmation: true,
+          contacts: confirmation.contacts,
+          callConfirmation: confirmation,
+        );
+      } on ActionSecurityException catch (error) {
+        await _recordDenied(principal, ActionCapability.requestPhoneDialer);
+        return ActionResult(message: error.message);
+      }
+    }
+
+    const settings = <String, String>{
+      'bluetooth': 'bluetooth',
+      'wi-fi': 'wifi',
+      'wifi': 'wifi',
+      'notifications': 'notifications',
+      'app permissions': 'app_permissions',
+      'accessibility settings': 'accessibility',
+    };
+    final settingMatches = settings.entries
+        .where((entry) =>
+            lower == 'open ${entry.key}' || lower == 'go to ${entry.key}')
+        .toList();
+    final settingMatch = settingMatches.isEmpty ? null : settingMatches.first;
+    if (settingMatch != null) {
+      await _authorize(principal, ActionCapability.openAndroidSettings);
+      if (settingMatch.value == 'accessibility') {
+        await _handoff(
+          principal,
+          ActionCapability.openAndroidSettings,
+          _bridge.openAccessibilitySettings,
+        );
+      } else {
+        await _handoff(
+          principal,
+          ActionCapability.openAndroidSettings,
+          () => _bridge.openSettings(settingMatch.value),
+        );
+      }
+      return ActionResult(message: 'Opened ${settingMatch.key} settings.');
+    }
+
+    return const ActionResult(
+      handled: false,
+      message:
+          'No deterministic local phone action matched that command. Load a compatible GGUF model for private reasoning, or explicitly choose Gemini and review its per-task consent dialog.',
+    );
+  }
+
+  Future<ActionResult> confirmCall({
+    required PendingCallConfirmation request,
+    required ContactMatch selected,
+    required ActionPrincipal principal,
+    required bool userConfirmed,
+  }) async {
+    if (!userConfirmed) {
+      _security.cancelCallConfirmation(principal: principal, request: request);
+      await _auditWriter('call_confirmation_cancelled', {
+        'principal': principal.name,
+        'capability': ActionCapability.requestPhoneDialer.name,
+      });
+      return const ActionResult(
+        message: 'Call cancelled. No dialer was opened.',
+      );
+    }
+
+    late final ContactMatch authorized;
+    try {
+      authorized = _security.authorizeConfirmedCall(
+        principal: principal,
+        request: request,
+        selected: selected,
+        userConfirmed: true,
+      );
+    } on ActionSecurityException {
+      await _recordDenied(principal, ActionCapability.requestPhoneDialer);
+      rethrow;
+    }
+    await _auditWriter('call_confirmation_accepted', {
+      'principal': principal.name,
+      'capability': ActionCapability.requestPhoneDialer.name,
+    });
+    await _handoff(
+      principal,
+      ActionCapability.requestPhoneDialer,
+      () => _bridge.openDialer(authorized.number),
+    );
+    return ActionResult(
+      message:
+          'Opened the dialer for ${authorized.name}. Review the number and press Call in the Android phone app.',
+    );
+  }
+
+  Future<void> cancelCall(
+    PendingCallConfirmation request, {
+    required ActionPrincipal principal,
+  }) async {
+    try {
+      _security.cancelCallConfirmation(principal: principal, request: request);
+    } on ActionSecurityException {
+      await _recordDenied(principal, ActionCapability.requestPhoneDialer);
+      rethrow;
+    }
+    await _auditWriter('call_confirmation_cancelled', {
+      'principal': principal.name,
+      'capability': ActionCapability.requestPhoneDialer.name,
+    });
+  }
+}

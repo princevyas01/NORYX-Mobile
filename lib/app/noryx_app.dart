@@ -1,0 +1,169 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../core/navigation/noryx_route_observer.dart';
+import '../core/services/runtime_journal.dart';
+import '../core/services/local_llm_service.dart';
+import '../core/storage/noryx_database.dart';
+import '../core/theme/noryx_theme.dart';
+import '../features/chat/chat_screen.dart';
+import '../features/diagnostics/diagnostics_screen.dart';
+import '../features/home/home_screen.dart';
+import '../features/more/more_screen.dart';
+import '../features/notes/notes_screen.dart';
+
+class NoryxApp extends StatefulWidget {
+  const NoryxApp({super.key});
+
+  @override
+  State<NoryxApp> createState() => _NoryxAppState();
+}
+
+class _NoryxAppState extends State<NoryxApp> {
+  bool _initializing = true;
+  String? _startupError;
+
+  @override
+  void initState() {
+    super.initState();
+    _initialize();
+  }
+
+  Future<void> _initialize() async {
+    if (mounted) setState(() { _initializing = true; _startupError = null; });
+    try {
+      await RuntimeJournal.instance.initialize();
+      await NoryxDatabase.instance.database;
+    } catch (error) {
+      _startupError = error.toString();
+    }
+    if (mounted) setState(() => _initializing = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'NORYX',
+      debugShowCheckedModeBanner: false,
+      theme: NoryxTheme.dark,
+      navigatorObservers: [noryxRouteObserver],
+      home: _initializing
+          ? const _StartupScreen()
+          : _startupError == null
+              ? const NoryxShell()
+              : _StartupFailureScreen(error: _startupError!, onRetry: _initialize),
+    );
+  }
+}
+
+class _StartupScreen extends StatelessWidget {
+  const _StartupScreen();
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.hub_rounded, size: 52, color: NoryxTheme.cyan),
+              SizedBox(height: 18),
+              Text('INITIALIZING NORYX', style: TextStyle(letterSpacing: 2, fontWeight: FontWeight.w700)),
+              SizedBox(height: 18),
+              SizedBox(width: 140, child: LinearProgressIndicator()),
+            ],
+          ),
+        ),
+      );
+}
+
+class _StartupFailureScreen extends StatelessWidget {
+  const _StartupFailureScreen({required this.error, required this.onRetry});
+  final String error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.warning_amber_rounded, size: 48, color: Colors.orange),
+                const SizedBox(height: 16),
+                const Text('NORYX could not initialize local storage', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700), textAlign: TextAlign.center),
+                const SizedBox(height: 10),
+                SelectableText(error, textAlign: TextAlign.center),
+                const SizedBox(height: 18),
+                FilledButton.icon(onPressed: onRetry, icon: const Icon(Icons.refresh), label: const Text('Retry initialization')),
+              ],
+            ),
+          ),
+        ),
+      );
+}
+
+class NoryxShell extends StatefulWidget {
+  const NoryxShell({super.key});
+
+  @override
+  State<NoryxShell> createState() => _NoryxShellState();
+}
+
+class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
+  int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(LocalLlmService.instance.unload());
+    super.dispose();
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    unawaited(LocalLlmService.instance.unload());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      // NORYX does not keep an LLM loaded for background inference.
+      unawaited(LocalLlmService.instance.unload());
+    }
+  }
+  final _pages = const [
+    HomeScreen(),
+    ChatScreen(),
+    NotesScreen(),
+    MoreScreen(),
+    DiagnosticsScreen(),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(child: IndexedStack(index: _index, children: _pages)),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _index,
+        onDestinationSelected: (value) => setState(() => _index = value),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.hub_outlined), selectedIcon: Icon(Icons.hub), label: 'Home'),
+          NavigationDestination(icon: Icon(Icons.graphic_eq), label: 'Assistant'),
+          NavigationDestination(icon: Icon(Icons.sticky_note_2_outlined), label: 'Notes'),
+          NavigationDestination(icon: Icon(Icons.grid_view_rounded), label: 'More'),
+          NavigationDestination(icon: Icon(Icons.monitor_heart_outlined), label: 'Diagnostics'),
+        ],
+      ),
+    );
+  }
+}

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">NORYX</string>
+    <string name="noryx_accessibility_label">NORYX screen interaction</string>
+    <string name="noryx_accessibility_description">Allows NORYX to read visible accessible text and perform explicitly requested navigation actions. Password fields are excluded. Screen content remains local and is not logged or uploaded.</string>
+</resources>
