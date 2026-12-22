@@ -36,6 +36,13 @@ class KwsModelPack {
   static const int maxKeywordLines = 32;
   static const int maxTokenCount = 250_000;
 
+  /// Known `-mobile` static-shape encoder that triggers an uncatchable C++
+  /// Ort::Exception (`Input shape:{17,1,128}, requested shape:{8,2,1,128}`)
+  /// inside sherpa-onnx 2.0.4 `/downsample/Reshape_1`.
+  static const Set<String> incompatibleEncoderSha256 = {
+    '7d5a25fbc14b423074fe0c58e1be388ccf3f1a815c649980232a0c47f81875e4',
+  };
+
   static void validateSelectedFileNames(Iterable<String> input) {
     final names = input.toList(growable: false);
     if (names.length != 5) {
@@ -157,6 +164,12 @@ class KwsModelPack {
       final expected = (entry['sha256'] as String).toLowerCase();
       if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(expected) || digest.toString() != expected) {
         throw FormatException('Model file integrity check failed: $name');
+      }
+      if (name == encoder && incompatibleEncoderSha256.contains(expected)) {
+        throw const FormatException(
+          'Legacy "-mobile" KWS encoder is incompatible with sherpa-onnx 2.0.4 (fixed reshape crash). '
+          'Open Model Manager and download "Zipformer2 GigaSpeech 3.3M (EN)" to update.',
+        );
       }
       hashes[name] = expected;
     }

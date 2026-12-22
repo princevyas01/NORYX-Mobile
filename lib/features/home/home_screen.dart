@@ -1,11 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/models/noryx_state.dart';
+import '../../core/services/android_bridge.dart';
+import '../../core/services/noryx_voice_assistant_service.dart';
+import '../../core/theme/noryx_theme.dart';
 import '../chat/chat_screen.dart';
+import '../holo/noryx_holo_controller.dart';
+import '../holo/noryx_holo_entity.dart';
+import '../holo/wake_overlay_screen.dart';
 import '../models/models_screen.dart';
 import '../permissions/permissions_screen.dart';
-import '../../core/services/android_bridge.dart';
-import '../../core/theme/noryx_theme.dart';
+import '../security/security_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -35,44 +41,132 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String _size(int bytes) => bytes <= 0 ? 'Unknown' : '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
 
+  Future<void> _toggleHeyNoryx() async {
+    final voice = NoryxVoiceAssistantService.instance;
+    if (voice.isArmed.value) {
+      await voice.stop();
+      return;
+    }
+    var mic = await Permission.microphone.status;
+    if (!mic.isGranted) mic = await Permission.microphone.request();
+    var notif = await Permission.notification.status;
+    if (!notif.isGranted) notif = await Permission.notification.request();
+    if (!mic.isGranted || !notif.isGranted) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Grant Microphone and Notifications first to arm Hey NORYX.')),
+        );
+      }
+      return;
+    }
+    try {
+      await voice.armWakeAssistant();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$error')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final voice = NoryxVoiceAssistantService.instance;
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(padding: const EdgeInsets.fromLTRB(20, 18, 20, 28), children: [
         Row(children: [
-          Container(width: 44, height: 44, decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(14), border: Border.all(color: NoryxTheme.cyan.withValues(alpha: .35))), child: const Icon(Icons.hub_rounded, color: NoryxTheme.cyan)),
+          Container(width: 44, height: 44, decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: .35))), child: const Icon(Icons.hub_rounded, color: Color(0xFFF5B84B))),
           const SizedBox(width: 12),
           const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('NORYX', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 2.4, fontSize: 21)), Text('MOBILE OPERATING AGENT', style: TextStyle(color: NoryxTheme.muted, fontSize: 10, letterSpacing: 1.4))])),
-          const _StatusPill(label: 'STOPPED', color: NoryxTheme.muted),
+          ValueListenableBuilder<bool>(
+            valueListenable: voice.isArmed,
+            builder: (_, armed, _) => _StatusPill(
+              label: armed ? 'ARMED' : 'STOPPED',
+              color: armed ? const Color(0xFFF5B84B) : NoryxTheme.muted,
+            ),
+          ),
         ]),
-        const SizedBox(height: 26),
-        Container(padding: const EdgeInsets.all(20), decoration: BoxDecoration(gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFF122638), Color(0xFF0B121D)]), borderRadius: BorderRadius.circular(24), border: Border.all(color: NoryxTheme.cyan.withValues(alpha: .18))), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('SYSTEM STATUS', style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.8, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 14),
-          const Text('Local controls ready.', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          Text('Voice activation remains disabled until wake-word and owner-verification models are installed and the runtime is validated.', style: TextStyle(color: Colors.white.withValues(alpha: .68), height: 1.45)),
-          const SizedBox(height: 18),
-          const Wrap(spacing: 8, runSpacing: 8, children: [
-            _StatusPill(label: 'MICROPHONE OFF', color: Color(0xFF83A3B8)),
-            _StatusPill(label: 'LOCAL FIRST', color: NoryxTheme.cyan),
-            _StatusPill(label: 'CLOUD CONSENT ONLY', color: Color(0xFF83A3B8)),
-          ]),
-          const SizedBox(height: 14),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            FilledButton.tonalIcon(
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PermissionsScreen())),
-              icon: const Icon(Icons.mic_outlined, size: 18),
-              label: const Text('Permissions'),
+        const SizedBox(height: 18),
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFF0A0908), Color(0xFF050609)],
             ),
-            FilledButton.tonalIcon(
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
-              icon: const Icon(Icons.download_outlined, size: 18),
-              label: const Text('Models'),
-            ),
-          ]),
-        ])),
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: .22)),
+          ),
+          child: Column(
+            children: [
+              GestureDetector(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const WakeOverlayScreen()),
+                ),
+                child: ValueListenableBuilder<AssistantHoloState>(
+                  valueListenable: voice.holoState,
+                  builder: (_, st, _) => ValueListenableBuilder<double>(
+                    valueListenable: voice.audioEnergy,
+                    builder: (_, energy, _) => NoryxHoloEntity(
+                      size: 210,
+                      state: st,
+                      audioEnergy: energy,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              ValueListenableBuilder<String>(
+                valueListenable: voice.statusText,
+                builder: (_, txt, _) => Text(
+                  txt,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Color(0xFFFFD88A), fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  ValueListenableBuilder<bool>(
+                    valueListenable: voice.isArmed,
+                    builder: (_, armed, _) => FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: armed ? Colors.redAccent : const Color(0xFFF5B84B),
+                        foregroundColor: Colors.black,
+                      ),
+                      onPressed: _toggleHeyNoryx,
+                      icon: Icon(armed ? Icons.stop_circle_outlined : Icons.mic, size: 18),
+                      label: Text(armed ? 'Stop Hey NORYX' : 'Arm Hey NORYX'),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const SecurityScreen()),
+                    ),
+                    icon: const Icon(Icons.record_voice_over_outlined, size: 18),
+                    label: const Text('Enroll Voice'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PermissionsScreen())),
+                    icon: const Icon(Icons.shield_outlined, size: 18),
+                    label: const Text('Permissions'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
+                    icon: const Icon(Icons.download_outlined, size: 18),
+                    label: const Text('Models'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 24),
         const Text('DEVICE TELEMETRY', style: TextStyle(fontSize: 11, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.5)),
         const SizedBox(height: 10),

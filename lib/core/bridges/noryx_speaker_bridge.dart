@@ -31,6 +31,33 @@ class NoryxSpeakerStatus {
   }
 }
 
+class StoredSpeakerProfile {
+  const StoredSpeakerProfile({
+    required this.profileId,
+    required this.engineId,
+    required this.modelSha256,
+    required this.createdAtEpochMs,
+    required this.embedding,
+  });
+
+  final String profileId;
+  final String engineId;
+  final String modelSha256;
+  final int createdAtEpochMs;
+  final List<double> embedding;
+
+  factory StoredSpeakerProfile.fromMap(Map<Object?, Object?> raw) => StoredSpeakerProfile(
+        profileId: raw['profileId']?.toString() ?? '',
+        engineId: raw['engineId']?.toString() ?? '',
+        modelSha256: raw['modelSha256']?.toString() ?? '',
+        createdAtEpochMs: (raw['createdAtEpochMs'] as num?)?.toInt() ?? 0,
+        embedding: (raw['embedding'] as List? ?? const [])
+            .whereType<num>()
+            .map((e) => e.toDouble())
+            .toList(growable: false),
+      );
+}
+
 class NoryxSpeakerBridge {
   NoryxSpeakerBridge._();
 
@@ -45,6 +72,30 @@ class NoryxSpeakerBridge {
   Future<List<String>> listProfiles() async {
     final raw = await _channel.invokeListMethod<dynamic>('listProfiles');
     return (raw ?? const []).map((e) => e.toString()).toList(growable: false);
+  }
+
+  Future<String> saveProfile({
+    required String engineId,
+    required String modelSha256,
+    required List<double> embedding,
+  }) async {
+    final id = await _channel.invokeMethod<String>('saveProfile', {
+      'engineId': engineId,
+      'modelSha256': modelSha256,
+      'embedding': embedding,
+    });
+    if (id == null || id.isEmpty) {
+      throw PlatformException(code: 'SAVE_FAILED', message: 'Encrypted speaker store returned no profile ID.');
+    }
+    return id;
+  }
+
+  Future<List<StoredSpeakerProfile>> loadProfiles() async {
+    final raw = await _channel.invokeListMethod<dynamic>('loadProfiles');
+    return (raw ?? const [])
+        .whereType<Map>()
+        .map((m) => StoredSpeakerProfile.fromMap(Map<Object?, Object?>.from(m)))
+        .toList(growable: false);
   }
 
   Future<bool> deleteProfile(String profileId) async {

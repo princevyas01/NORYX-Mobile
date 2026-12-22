@@ -4,6 +4,7 @@ import android.content.Context
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.UUID
 
 /**
  * Flutter bridge for M011 owner speaker personalization profile storage.
@@ -42,6 +43,49 @@ class NoryxSpeakerBridge : FlutterPlugin, MethodChannel.MethodCallHandler {
                     )
                 }
                 "listProfiles" -> result.success(store.listProfileIds())
+                "saveProfile" -> {
+                    val engineId = call.argument<String>("engineId")?.trim().orEmpty()
+                    val modelSha256 = call.argument<String>("modelSha256")?.trim()?.lowercase().orEmpty()
+                    val rawEmbedding = call.argument<List<*>>("embedding")
+                        ?: return result.error("INVALID_EMBEDDING", "embedding vector is required", null)
+                    val floats = FloatArray(rawEmbedding.size) { idx ->
+                        val v = (rawEmbedding[idx] as? Number)?.toFloat()
+                            ?: return result.error("INVALID_EMBEDDING", "embedding element must be numeric", null)
+                        if (!v.isFinite()) return result.error("INVALID_EMBEDDING", "embedding contains non-finite value", null)
+                        v
+                    }
+                    val profileId = UUID.randomUUID().toString()
+                    try {
+                        store.save(
+                            EncryptedSpeakerProfileStore.Profile(
+                                profileId = profileId,
+                                engineId = engineId,
+                                modelSha256 = modelSha256,
+                                createdAtEpochMs = System.currentTimeMillis(),
+                                embedding = floats,
+                            )
+                        )
+                    } finally {
+                        floats.fill(0f)
+                    }
+                    result.success(profileId)
+                }
+                "loadProfiles" -> {
+                    val entries = store.listProfileIds().mapNotNull { id ->
+                        runCatching { store.load(id) }.getOrNull()?.let { profile ->
+                            val out = mapOf(
+                                "profileId" to profile.profileId,
+                                "engineId" to profile.engineId,
+                                "modelSha256" to profile.modelSha256,
+                                "createdAtEpochMs" to profile.createdAtEpochMs,
+                                "embedding" to profile.embedding.map { it.toDouble() },
+                            )
+                            profile.embedding.fill(0f)
+                            out
+                        }
+                    }
+                    result.success(entries)
+                }
                 "deleteProfile" -> {
                     val id = call.argument<String>("profileId")
                         ?: return result.error("INVALID_ID", "profileId is required", null)

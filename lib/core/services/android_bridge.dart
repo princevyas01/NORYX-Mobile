@@ -7,11 +7,24 @@ import '../models/noryx_state.dart';
 class AndroidBridge {
   static const _channel = MethodChannel('com.noryx.mobile/native');
   static const _voiceAudioChannel = EventChannel('com.noryx.mobile/voice_audio');
+  static const _wakeOverlayChannel = EventChannel('com.noryx.mobile/wake_events');
 
   Stream<Object?> get voiceCaptureEvents => _voiceAudioChannel.receiveBroadcastStream();
+  Stream<Object?> get wakeOverlayEvents => _wakeOverlayChannel.receiveBroadcastStream();
   Stream<VoiceAudioFrame> get voiceAudioFrames => voiceCaptureEvents
       .where((event) => event is Map && event['type'] == 'audio')
       .map(VoiceAudioFrame.fromEvent);
+
+  Future<void> playPcm({required List<double> samples, required int sampleRate}) =>
+      _channel.invokeMethod<void>('playPcm', {'samples': samples, 'sampleRate': sampleRate});
+  Future<void> stopPcm() => _channel.invokeMethod<void>('stopPcm');
+  Future<void> triggerWakeOverlay({String label = 'Hey NORYX'}) =>
+      _channel.invokeMethod<void>('triggerWakeOverlay', {'label': label});
+  Future<void> dismissWakeOverlay() => _channel.invokeMethod<void>('dismissWakeOverlay');
+  Future<void> openBatterySettings() => _channel.invokeMethod<void>('openBatterySettings');
+  Future<void> openAssistantSettings() => _channel.invokeMethod<void>('openAssistantSettings');
+  Future<void> openFullScreenIntentSettings() =>
+      _channel.invokeMethod<void>('openFullScreenIntentSettings');
 
   Future<void> startVoiceCapture({required String captureId}) =>
       _channel.invokeMethod<void>('startVoiceCapture', {'captureId': captureId});

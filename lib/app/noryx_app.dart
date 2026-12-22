@@ -3,15 +3,20 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/navigation/noryx_route_observer.dart';
-import '../core/services/runtime_journal.dart';
+import '../core/services/android_bridge.dart';
 import '../core/services/local_llm_service.dart';
+import '../core/services/noryx_voice_assistant_service.dart';
+import '../core/services/runtime_journal.dart';
 import '../core/storage/noryx_database.dart';
 import '../core/theme/noryx_theme.dart';
 import '../features/chat/chat_screen.dart';
 import '../features/diagnostics/diagnostics_screen.dart';
+import '../features/holo/wake_overlay_screen.dart';
 import '../features/home/home_screen.dart';
 import '../features/more/more_screen.dart';
 import '../features/notes/notes_screen.dart';
+
+final GlobalKey<NavigatorState> noryxNavigatorKey = GlobalKey<NavigatorState>();
 
 class NoryxApp extends StatefulWidget {
   const NoryxApp({super.key});
@@ -23,11 +28,29 @@ class NoryxApp extends StatefulWidget {
 class _NoryxAppState extends State<NoryxApp> {
   bool _initializing = true;
   String? _startupError;
+  StreamSubscription<Object?>? _wakeOverlaySub;
 
   @override
   void initState() {
     super.initState();
     _initialize();
+    _wakeOverlaySub = AndroidBridge().wakeOverlayEvents.listen((event) {
+      if (event is Map && event['type'] == 'wake_overlay') {
+        final nav = noryxNavigatorKey.currentState;
+        if (nav != null && !NoryxVoiceAssistantService.instance.overlayOpen.value) {
+          NoryxVoiceAssistantService.instance.overlayOpen.value = true;
+          nav.push(MaterialPageRoute(builder: (_) => const WakeOverlayScreen()));
+        } else if (nav != null) {
+          nav.push(MaterialPageRoute(builder: (_) => const WakeOverlayScreen()));
+        }
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_wakeOverlaySub?.cancel());
+    super.dispose();
   }
 
   Future<void> _initialize() async {
@@ -44,6 +67,7 @@ class _NoryxAppState extends State<NoryxApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: noryxNavigatorKey,
       title: 'NORYX',
       debugShowCheckedModeBanner: false,
       theme: NoryxTheme.dark,

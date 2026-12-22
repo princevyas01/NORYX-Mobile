@@ -189,22 +189,22 @@ const List<RecommendedGgufModel> kRecommendedGgufModels = [
 const List<ModelCatalogEntry> kRecommendedRoleModels = [
   // --- WAKE WORD (KWS) ---
   ModelCatalogEntry(
-    id: 'kws-gigaspeech-3.3m-mobile',
+    id: 'kws-gigaspeech-3.3m',
     role: ModelRole.kws,
-    name: 'Zipformer2 GigaSpeech 3.3M (Mobile EN)',
-    fileName: 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2',
+    name: 'Zipformer2 GigaSpeech 3.3M (EN)',
+    fileName: 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2',
     format: ModelPackageFormat.tarBz2KwsPack,
     downloadUrl:
-        'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2',
-    approxSizeBytes: 15667804,
-    expectedSha256: '2e6ac2577310bfa2f4b6b5fab0478b868c9d0b2cb2c51b3e13b50581b588864d',
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2',
+    approxSizeBytes: 17626723,
+    expectedSha256: 'f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a',
     license: 'Apache-2.0 (k2-fsa/sherpa-onnx)',
     languages: 'English (open-vocabulary)',
     summary:
-        'Lightweight 5.2 MiB streaming wake-word pack. Auto-connects directly to the Security Centre wake-word diagnostic.',
+        'Standard dynamic-shape INT8 streaming wake-word pack (~5.0 MiB installed, verified on sherpa-onnx 2.0.4). Auto-loads 12 "Hey NORYX" phonetic variants.',
     extractFileNames: [
       'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
-      'decoder-epoch-12-avg-2-chunk-16-left-64.onnx',
+      'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
       'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
       'tokens.txt',
       'keywords.txt',

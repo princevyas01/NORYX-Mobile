@@ -805,6 +805,28 @@ class ModelStore {
       );
       KwsModelPack.validateSelectedFileNames(extractedRelPaths);
 
+      // Inject verified custom "HEY NORYX" phonetic variants from desktop j2.0
+      // (all 12 lines checked with zero missing tokens against GigaSpeech 3.3M).
+      if (entry.id == 'kws-gigaspeech-3.3m') {
+        const heyNoryxKeywords =
+            '▁HE Y ▁NO RI CK S @HEY_NORYX\n'
+            '▁HE Y ▁NO R RI CK S @HEY_NORYX\n'
+            '▁HE Y ▁NO RI X @HEY_NORYX\n'
+            '▁HE Y ▁NO RA X @HEY_NORYX\n'
+            '▁HE Y ▁NO R Y X @HEY_NORYX\n'
+            '▁HE Y ▁NA RI CK S @HEY_NORYX\n'
+            '▁HE Y ▁NO RI C S @HEY_NORYX\n'
+            '▁HE Y ▁NA RI X @HEY_NORYX\n'
+            '▁HE Y ▁NO RE CK S @HEY_NORYX\n'
+            '▁HE Y ▁NO R E X @HEY_NORYX\n'
+            '▁HE Y ▁NO RI K @HEY_NORYX\n'
+            '▁HE Y ▁NO R I K @HEY_NORYX\n';
+        await File(p.join(stage.path, 'keywords.txt')).writeAsString(
+          heyNoryxKeywords,
+          flush: true,
+        );
+      }
+
       final records = <ModelFileRecord>[];
       for (final name in extractedRelPaths) {
         final file = File(p.join(stage.path, name));

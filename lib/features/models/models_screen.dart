@@ -467,42 +467,42 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.kws,
-                    badge: 'DIAGNOSTIC LIVE',
+                    badge: 'HEY NORYX LIVE',
                     badgeColor: Colors.greenAccent,
                     subtitle:
-                        'Downloads, verifies SHA-256, extracts the 5 Zipformer2 files, and connects automatically to Security Centre → Start wake test.',
+                        'Installs Zipformer2 + all 12 verified "HEY NORYX" phonetic variants from desktop j2.0. Auto-connects to Home → Arm Hey NORYX & Security Centre.',
                   ),
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.speaker,
-                    badge: 'PERSONALIZATION ONLY',
-                    badgeColor: Colors.orangeAccent,
+                    badge: 'ENROLLMENT LIVE',
+                    badgeColor: const Color(0xFFF5B84B),
                     subtitle:
-                        'Speaker matching is NEVER authentication or call authorization. Model files download & verify via SpeakerModelPack; embedding runtime attachment is pending.',
+                        'Powers real 5-sample owner voice enrollment & cosine matching inside Security Centre (encrypted via Android Keystore). Personalization only — NEVER authorizes calls.',
                   ),
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.asr,
-                    badge: 'RUNTIME WIRING PENDING',
-                    badgeColor: NoryxTheme.muted,
+                    badge: 'WHISPER FFI LIVE',
+                    badgeColor: Colors.greenAccent,
                     subtitle:
-                        'Multilingual offline speech-to-text (English, Hindi, Marathi, Hinglish). Files download & SHA-256 verify inside NORYX.',
+                        'Multilingual offline speech-to-text (English, Hindi, Marathi, Hinglish) executed via sherpa-onnx when Hey NORYX wakes.',
                   ),
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.vad,
-                    badge: 'RUNTIME WIRING PENDING',
+                    badge: 'VERIFIED STORAGE',
                     badgeColor: NoryxTheme.muted,
                     subtitle:
-                        'Detects speech start/end locally so ASR runs only when someone speaks.',
+                        'Detects speech start/end locally (RMS trim currently active; Silero ONNX model ready for swap).',
                   ),
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.tts,
-                    badge: 'RUNTIME WIRING PENDING',
-                    badgeColor: NoryxTheme.muted,
+                    badge: 'PIPER FFI LIVE',
+                    badgeColor: Colors.greenAccent,
                     subtitle:
-                        'Offline neural voices (English & Hindi). Note: no official Marathi Piper voice exists in sherpa-onnx releases yet.',
+                        'Offline neural voice playback via Android AudioTrack (English & Hindi). Note: no official Marathi Piper voice exists in sherpa-onnx releases yet.',
                   ),
                   const SizedBox(height: 12),
                   _safetyBoundariesCard(),
@@ -1084,10 +1084,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
                 onChanged: (value) => _saveConfig(config.copyWith(maxTokens: value)),
               ),
               _settingDropdown<GpuMode>(
-                label: 'Inference backend',
+                label: 'Backend',
                 value: config.gpuMode,
                 values: const [GpuMode.cpuOnly],
-                labelFor: (_) => 'CPU only (Vulkan library not bundled)',
+                labelFor: (_) => 'CPU only (no Vulkan .so)',
                 onChanged: (value) => _saveConfig(config.copyWith(gpuMode: value)),
               ),
               if (_savingConfig) const LinearProgressIndicator(minHeight: 2),

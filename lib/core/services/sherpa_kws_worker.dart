@@ -9,9 +9,10 @@ import '../models/kws_model_pack.dart';
 /// Owns all sherpa FFI objects in a dedicated isolate. Only immutable paths,
 /// bounded PCM frames, acknowledgements and scalar events cross the isolate.
 class SherpaKwsWorker {
-  SherpaKwsWorker({this.maxOutstandingFrames = 4});
+  SherpaKwsWorker({this.maxOutstandingFrames = 4, this.stopOnWake = true});
 
   final int maxOutstandingFrames;
+  final bool stopOnWake;
   final StreamController<String> _detections = StreamController.broadcast();
   ReceivePort? _events;
   StreamSubscription<Object?>? _eventSubscription;
@@ -51,6 +52,7 @@ class SherpaKwsWorker {
           'joiner': pack.joiner,
           'tokens': pack.tokens,
           'keywords': pack.keywords,
+          'stopOnWake': stopOnWake,
         },
         onError: _events!.sendPort,
         onExit: _events!.sendPort,
@@ -228,11 +230,12 @@ Future<void> sherpaKwsWorkerMain(Map<String, Object?> args) async {
         model: model,
         maxActivePaths: 4,
         numTrailingBlanks: 1,
-        keywordsScore: 1.0,
-        keywordsThreshold: 0.25,
+        keywordsScore: 1.2,
+        keywordsThreshold: 0.22,
         keywordsFile: args['keywords']! as String,
       ),
     );
+    final stopOnWake = args['stopOnWake'] != false;
     stream = spotter.createStream();
     events.send({'type': 'ready', 'commandPort': commands.sendPort});
 
@@ -262,10 +265,10 @@ Future<void> sherpaKwsWorkerMain(Map<String, Object?> args) async {
           }
         }
         events.send({'type': 'ack', 'sequence': sequence});
-        // Do not process any already-queued audio after the first wake hit.
-        // The diagnostic must close at the wake phrase, not continue listening
-        // while the main isolate schedules native microphone shutdown.
-        if (wakeDetected) break;
+        // For diagnostic tests, close immediately at the first wake hit.
+        // Continuous assistant mode keeps the lightweight KWS worker alive
+        // across turns while the main isolate captures/processes the command.
+        if (wakeDetected && stopOnWake) break;
       } catch (error, stack) {
         events.send({'type': 'error', 'message': '$error\n$stack'});
         break;

@@ -6,7 +6,12 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../core/bridges/noryx_speaker_bridge.dart';
 import '../../core/navigation/noryx_route_observer.dart';
 import '../../core/services/android_bridge.dart';
+import '../../core/services/noryx_voice_assistant_service.dart';
+import '../../core/services/owner_voice_service.dart';
 import '../../core/services/voice_service.dart';
+import '../holo/noryx_holo_controller.dart';
+import '../holo/noryx_holo_entity.dart';
+import '../models/models_screen.dart';
 
 class SecurityScreen extends StatefulWidget {
   const SecurityScreen({super.key});
@@ -24,12 +29,19 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
   bool _wakeDetected = false;
   Route<dynamic>? _subscribedRoute;
   String _wakeTestStatus = 'STOPPED · microphone is not in use';
+  bool _recordingSample = false;
+  String _ownerVoiceStatus = 'Record 5 short samples to personalize voice recognition (AES-256-GCM encrypted).';
+  bool _ownerModelReady = false;
+  bool _ownerEnrolled = false;
+  double _ownerThreshold = OwnerVoiceService.instance.threshold;
+  AssistantHoloState _enrollHoloState = AssistantHoloState.idle;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _kwsPack = _voice.canArmWakeWord();
+    unawaited(_refreshOwnerVoiceState());
     _wakeSubscription = _voice.wakeEvents.listen(
       (detection) {
         if (!mounted) return;
@@ -123,7 +135,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
       final ready = await _voice.canArmWakeWord();
       if (!mounted) return;
       if (!ready) {
-        setState(() => _wakeTestStatus = 'BLOCKED · import a compatible, hash-verified Zipformer2 KWS pack first.');
+        setState(() => _wakeTestStatus = 'BLOCKED · download "Zipformer2 GigaSpeech 3.3M (EN)" in Model Manager first.');
         return;
       }
       final permitted = await _ensureRuntimePermissions();
@@ -171,10 +183,291 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
     super.dispose();
   }
 
+  Future<void> _refreshOwnerVoiceState() async {
+    final model = await OwnerVoiceService.instance.inspectActiveSpeakerModel();
+    final enrolled = await OwnerVoiceService.instance.hasEnrolledProfile();
+    if (!mounted) return;
+    setState(() {
+      _ownerModelReady = model != null;
+      _ownerEnrolled = enrolled;
+    });
+  }
+
+  Future<void> _recordEnrollmentSample() async {
+    if (_recordingSample || _armed) return;
+    final ok = await _ensureRuntimePermissions();
+    if (!mounted || !ok) return;
+    setState(() {
+      _recordingSample = true;
+      _enrollHoloState = AssistantHoloState.verifyingOwner;
+      _ownerVoiceStatus = 'Listening (4 seconds)… speak the prompt above clearly.';
+    });
+    try {
+      final audio = await NoryxVoiceAssistantService.instance
+          .captureSingleUtterance(duration: const Duration(seconds: 4));
+      final res = await OwnerVoiceService.instance.addEnrollmentSample(audio);
+      audio.fillRange(0, audio.length, 0);
+      if (!mounted) return;
+      setState(() {
+        _ownerVoiceStatus = res.message;
+        _enrollHoloState = res.accepted ? AssistantHoloState.executing : AssistantHoloState.error;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _ownerVoiceStatus = 'Enrollment capture failed: $error';
+          _enrollHoloState = AssistantHoloState.error;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _recordingSample = false);
+    }
+  }
+
+  Future<void> _saveEnrolledProfile() async {
+    setState(() {
+      _recordingSample = true;
+      _enrollHoloState = AssistantHoloState.interpretingCommand;
+      _ownerVoiceStatus = 'Encrypting & saving voice centroid to Android Keystore…';
+    });
+    try {
+      final saved = await OwnerVoiceService.instance.finalizeAndSaveEnrollment();
+      if (!mounted) return;
+      setState(() {
+        _ownerEnrolled = true;
+        _enrollHoloState = AssistantHoloState.idle;
+        _ownerVoiceStatus =
+            'Owner voice enrolled (mean consistency ${saved.meanConsistency.toStringAsFixed(2)}, AES-256-GCM encrypted). Raw audio discarded.';
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _ownerVoiceStatus = 'Save failed: $error';
+          _enrollHoloState = AssistantHoloState.error;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _recordingSample = false);
+    }
+  }
+
+  Future<void> _testOwnerVoice() async {
+    if (_recordingSample || _armed) return;
+    final ok = await _ensureRuntimePermissions();
+    if (!mounted || !ok) return;
+    setState(() {
+      _recordingSample = true;
+      _enrollHoloState = AssistantHoloState.verifyingOwner;
+      _ownerVoiceStatus = 'Speak any short sentence (3 seconds) to test recognition…';
+    });
+    try {
+      final audio = await NoryxVoiceAssistantService.instance
+          .captureSingleUtterance(duration: const Duration(seconds: 3));
+      final res = await OwnerVoiceService.instance.verifyAudio(audio);
+      audio.fillRange(0, audio.length, 0);
+      if (!mounted) return;
+      setState(() {
+        _ownerVoiceStatus = '${res.reason} (${res.voicedSeconds.toStringAsFixed(1)}s voiced)';
+        _enrollHoloState = res.accepted ? AssistantHoloState.speaking : AssistantHoloState.error;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _ownerVoiceStatus = 'Voice test failed: $error';
+          _enrollHoloState = AssistantHoloState.error;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _recordingSample = false);
+    }
+  }
+
+  Widget _ownerEnrollmentCard() {
+    final svc = OwnerVoiceService.instance;
+    final pending = svc.pendingSampleCount;
+    final promptIndex = pending < kOwnerEnrollmentPrompts.length
+        ? pending
+        : kOwnerEnrollmentPrompts.length - 1;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'OWNER VOICE ENROLLMENT (M011)',
+              style: TextStyle(
+                color: Color(0xFFF5B84B),
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1.0,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Center(
+              child: ValueListenableBuilder<double>(
+                valueListenable: NoryxVoiceAssistantService.instance.audioEnergy,
+                builder: (_, energy, _) => NoryxHoloEntity(
+                  size: 136,
+                  state: _enrollHoloState,
+                  audioEnergy: energy,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _ownerModelReady
+                  ? (_ownerEnrolled
+                      ? 'Status: Owner profile enrolled · ready to match voice.'
+                      : 'Status: Speaker model ready · record $pending/${OwnerVoiceService.requiredSamples} samples.')
+                  : 'Status: Speaker embedding model not downloaded yet.',
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+            ),
+            const SizedBox(height: 6),
+            if (!_ownerModelReady)
+              FilledButton.tonalIcon(
+                onPressed: () async {
+                  await Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const ModelsScreen()),
+                  );
+                  await _refreshOwnerVoiceState();
+                },
+                icon: const Icon(Icons.download_outlined, size: 16),
+                label: const Text('Download WeSpeaker CAM++ in Model Manager'),
+              )
+            else ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF141820),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: 0.3)),
+                ),
+                child: Text(
+                  'Prompt ${promptIndex + 1}/${OwnerVoiceService.requiredSamples}:\n“${kOwnerEnrollmentPrompts[promptIndex]}”',
+                  style: const TextStyle(fontSize: 12, color: Color(0xFFFFD88A), height: 1.35),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(_ownerVoiceStatus, style: const TextStyle(fontSize: 12, height: 1.35)),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _recordingSample ? null : _recordEnrollmentSample,
+                    icon: const Icon(Icons.mic, size: 16),
+                    label: Text(_recordingSample ? 'Recording…' : 'Record sample ($pending/${OwnerVoiceService.requiredSamples})'),
+                  ),
+                  if (svc.hasEnoughSamples)
+                    FilledButton.tonalIcon(
+                      onPressed: _recordingSample ? null : _saveEnrolledProfile,
+                      icon: const Icon(Icons.lock_outline, size: 16),
+                      label: const Text('Save encrypted profile'),
+                    ),
+                  if (_ownerEnrolled)
+                    OutlinedButton.icon(
+                      onPressed: _recordingSample ? null : _testOwnerVoice,
+                      icon: const Icon(Icons.hearing_outlined, size: 16),
+                      label: const Text('Test my voice'),
+                    ),
+                  if (pending > 0)
+                    TextButton(
+                      onPressed: _recordingSample
+                          ? null
+                          : () {
+                              svc.cancelEnrollment();
+                              setState(() {
+                                _enrollHoloState = AssistantHoloState.idle;
+                                _ownerVoiceStatus = 'Enrollment samples cleared.';
+                              });
+                            },
+                      child: const Text('Cancel'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  const Text('Match threshold', style: TextStyle(fontSize: 11, color: Colors.white70)),
+                  Expanded(
+                    child: Slider(
+                      value: _ownerThreshold,
+                      min: 0.25,
+                      max: 0.85,
+                      divisions: 12,
+                      label: _ownerThreshold.toStringAsFixed(2),
+                      onChanged: (v) {
+                        svc.setThreshold(v);
+                        setState(() => _ownerThreshold = v);
+                      },
+                    ),
+                  ),
+                  Text(_ownerThreshold.toStringAsFixed(2), style: const TextStyle(fontSize: 11)),
+                ],
+              ),
+            ],
+            const Text(
+              'Personalization only: speaker matching never replaces Android BiometricPrompt or call confirmation. Raw audio is discarded immediately after computing the embedding.',
+              style: TextStyle(fontSize: 11, color: Colors.white60, height: 1.35),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _lockScreenWakeSettingsCard() => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'LOCK-SCREEN WAKE & SIRI-LIKE STANDBY',
+                style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 0.8),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Android 16 reserves always-off hardware DSP hotword ("Hey Siri" / "Hey Google") for privileged pre-installed system apps. NORYX uses the closest non-root approach: a lightweight foreground wake listener (~5.2 MiB Zipformer2 "Hey NORYX") that stays armed while locked and launches the golden particle entity over the lock screen.',
+                style: TextStyle(fontSize: 12, height: 1.4, color: Colors.white70),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => AndroidBridge().openFullScreenIntentSettings(),
+                    icon: const Icon(Icons.lock_open_outlined, size: 16),
+                    label: const Text('Lock-screen wake access'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => AndroidBridge().openBatterySettings(),
+                    icon: const Icon(Icons.battery_saver_outlined, size: 16),
+                    label: const Text('Keep awake in battery'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => AndroidBridge().openAssistantSettings(),
+                    icon: const Icon(Icons.assistant_outlined, size: 16),
+                    label: const Text('Default assistant settings'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('Security centre')),
         body: ListView(padding: const EdgeInsets.all(16), children: [
+          _ownerEnrollmentCard(),
+          const SizedBox(height: 8),
+          _lockScreenWakeSettingsCard(),
+          const SizedBox(height: 8),
           const Card(
             child: Padding(
               padding: EdgeInsets.all(16),
@@ -182,7 +475,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                 Text('ACTION SECURITY', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1.0)),
                 SizedBox(height: 8),
                 Text(
-                  'Interactive UI is the only currently authorized action source. Language-model, background and voice-originated device actions are denied by the central policy. Calls require selecting an exact resolved contact/number and a fresh one-time confirmation; NORYX opens ACTION_DIAL only and never places a call directly. Confirmation challenges expire after two minutes and cannot be replayed. Biometric authentication is not implemented, so unsupported high-risk actions remain unavailable.',
+                  'Interactive UI is the only currently authorized action source for high-risk actions. Language-model and background device actions are denied by the central policy. Calls require selecting an exact resolved contact/number and a fresh one-time confirmation; NORYX opens ACTION_DIAL only and never places a call directly. Confirmation challenges expire after two minutes and cannot be replayed. AndroidX BiometricPrompt + Keystore auth-per-use protects sensitive actions in Operating Agent.',
                   style: TextStyle(height: 1.45),
                 ),
               ]),
@@ -245,14 +538,20 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
             ),
           ),
           const SizedBox(height: 8),
-          FutureBuilder<bool>(
-            future: _voice.isOwnerVerificationOperational,
-            builder: (context, snapshot) => Card(
-              child: ListTile(
-                leading: const Icon(Icons.record_voice_over_outlined),
-                title: const Text('Owner voice verification'),
-                subtitle: Text(snapshot.data == true ? 'OPERATIONAL' : 'NOT OPERATIONAL · enrollment/runtime unavailable'),
-                trailing: const Icon(Icons.lock_outline),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.record_voice_over_outlined),
+              title: const Text('Owner voice verification'),
+              subtitle: Text(
+                _ownerEnrolled
+                    ? 'ENROLLED · personalization gate active (NOT biometric auth)'
+                    : _ownerModelReady
+                        ? 'READY TO ENROLL · record 5 samples above'
+                        : 'NEEDS MODEL · download WeSpeaker CAM++ in Model Manager',
+              ),
+              trailing: Icon(
+                _ownerEnrolled ? Icons.verified_user_outlined : Icons.lock_outline,
+                color: _ownerEnrolled ? Colors.lightGreenAccent : null,
               ),
             ),
           ),
@@ -292,7 +591,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                   subtitle: Text(
                     s == null
                         ? (snapshot.hasError ? 'Native store unavailable: ${snapshot.error}' : 'Checking encrypted store…')
-                        : 'Store ready · ${s.profileCount} profile(s) · ${s.encryption}\nEmbedding engine: ${s.embeddingEngineAttached ? "attached" : "awaiting validated model"} · Auth privilege: NONE',
+                        : 'Store ready · ${s.profileCount} profile(s) · ${s.encryption}\nEmbedding runtime: Dart sherpa_onnx (WeSpeaker/3D-Speaker ONNX) · Auth privilege: NONE',
                   ),
                   trailing: (s?.profileCount ?? 0) > 0
                       ? IconButton(

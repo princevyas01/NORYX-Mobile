@@ -3,6 +3,8 @@ package com.noryx.mobile
 import android.Manifest
 import android.app.ActivityManager
 import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -15,6 +17,8 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.provider.ContactsContract
 import android.provider.Settings
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -37,11 +41,24 @@ import com.noryx.mobile.resource.NoryxModelManagerBridge
 import com.noryx.mobile.resource.NoryxModelManagerHooks
 import com.noryx.mobile.speaker.NoryxSpeakerBridge
 import com.noryx.mobile.voice.NoryxVoiceBridge
+import com.noryx.mobile.voice.Pcm16AudioPlayback
+import com.noryx.mobile.voice.SynthesizedSpeech
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterFragmentActivity() {
     private val channelName = "com.noryx.mobile/native"
     private val voiceAudioChannelName = "com.noryx.mobile/voice_audio"
+    private val wakeEventsChannelName = "com.noryx.mobile/wake_events"
+    private val wakeChannelId = "noryx_wake_overlay"
+    private val wakeNotificationId = 6401
+    private val actionWakeOverlay = "com.noryx.mobile.ACTION_WAKE_OVERLAY"
     @Volatile private var activityResumed = false
+    @Volatile private var wakeEventSink: EventChannel.EventSink? = null
+    @Volatile private var pendingWakeLabel: String? = null
+    private val pcmPlayback = Pcm16AudioPlayback()
+    private val ttsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NORYX-TtsPlayback").apply { isDaemon = true }
+    }
 
     private val allowedLaunchPackages = setOf(
         "com.whatsapp", "com.google.android.youtube", "com.android.chrome", "com.google.android.gm",
@@ -65,12 +82,61 @@ class MainActivity : FlutterFragmentActivity() {
                 VoiceCaptureService.requestStopForConsumerDetached(this@MainActivity)
             }
         })
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, wakeEventsChannelName).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                wakeEventSink = events
+                pendingWakeLabel?.let { label ->
+                    pendingWakeLabel = null
+                    events?.success(mapOf("type" to "wake_overlay", "label" to label))
+                }
+            }
+
+            override fun onCancel(arguments: Any?) {
+                wakeEventSink = null
+            }
+        })
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
                     "getDeviceInfo" -> result.success(getDeviceInfo())
                     "startVoiceCapture" -> startVoiceCapture(call, result)
                     "stopVoiceCapture" -> stopVoiceCapture(call, result)
+                    "playPcm" -> playPcm(call, result)
+                    "stopPcm" -> {
+                        pcmPlayback.close()
+                        result.success(null)
+                    }
+                    "triggerWakeOverlay" -> {
+                        val label = call.argument<String>("label") ?: "Hey NORYX"
+                        triggerWakeOverlay(label)
+                        result.success(null)
+                    }
+                    "dismissWakeOverlay" -> {
+                        dismissWakeOverlay()
+                        result.success(null)
+                    }
+                    "openBatterySettings" -> {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        result.success(null)
+                    }
+                    "openAssistantSettings" -> {
+                        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                        result.success(null)
+                    }
+                    "openFullScreenIntentSettings" -> {
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            startActivity(
+                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                                    .setData(Uri.parse("package:$packageName"))
+                            )
+                        } else {
+                            startActivity(
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                            )
+                        }
+                        result.success(null)
+                    }
                     "launchApp" -> launchApp(call, result)
                     "resolveContacts" -> resolveContacts(call, result)
                     "openDialer" -> openDialer(call, result)
@@ -274,10 +340,119 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        pcmPlayback.close()
+        ttsExecutor.shutdownNow()
         // Engine detachment normally invokes EventChannel.onCancel. This explicit
         // stop also covers Activity destruction before the stream cancellation.
         VoiceCaptureService.requestStopForConsumerDetached(this)
         super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == actionWakeOverlay) {
+            val label = intent.getStringExtra("wake_label") ?: "Hey NORYX"
+            applyLockScreenWakeFlags(true)
+            emitWakeOverlay(label)
+        }
+    }
+
+    private fun playPcm(call: MethodCall, result: MethodChannel.Result) {
+        val raw = call.argument<List<*>>("samples") ?: return result.success(null)
+        val rate = call.argument<Number>("sampleRate")?.toInt() ?: 22050
+        if (raw.isEmpty()) return result.success(null)
+        val floats = FloatArray(raw.size) { i -> ((raw[i] as? Number)?.toFloat() ?: 0f).coerceIn(-1f, 1f) }
+        ttsExecutor.execute {
+            try {
+                pcmPlayback.play(SynthesizedSpeech(floats, rate))
+                runOnUiThread { result.success(null) }
+            } catch (e: Exception) {
+                runOnUiThread { result.error("TTS_PLAY_FAILED", e.message ?: e.javaClass.simpleName, null) }
+            }
+        }
+    }
+
+    private fun applyLockScreenWakeFlags(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(enabled)
+            setTurnScreenOn(enabled)
+        } else {
+            @Suppress("DEPRECATION")
+            if (enabled) {
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            } else {
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            }
+        }
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun emitWakeOverlay(label: String) {
+        val sink = wakeEventSink
+        if (sink != null) {
+            runOnUiThread { sink.success(mapOf("type" to "wake_overlay", "label" to label)) }
+        } else {
+            pendingWakeLabel = label
+        }
+    }
+
+    private fun triggerWakeOverlay(label: String) {
+        runOnUiThread { applyLockScreenWakeFlags(true) }
+        emitWakeOverlay(label)
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                wakeChannelId,
+                "NORYX Wake Overlay",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Shows the NORYX holographic entity when Hey NORYX is detected"
+                setSound(null, null)
+                enableVibration(true)
+            }
+            manager.createNotificationChannel(channel)
+        }
+        val wakeIntent = Intent(this, MainActivity::class.java).apply {
+            action = actionWakeOverlay
+            putExtra("wake_label", label)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            6402,
+            wakeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, wakeChannelId)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("NORYX awake")
+            .setContentText(label)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setFullScreenIntent(pi, true)
+            .setContentIntent(pi)
+            .build()
+        manager.notify(wakeNotificationId, notification)
+        if (!activityResumed) {
+            runCatching { startActivity(wakeIntent) }
+        }
+    }
+
+    private fun dismissWakeOverlay() {
+        runOnUiThread { applyLockScreenWakeFlags(false) }
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(wakeNotificationId)
     }
 
     private fun stopVoiceCapture(call: MethodCall, result: MethodChannel.Result) {
