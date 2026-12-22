@@ -52,7 +52,7 @@ class MoreScreen extends StatelessWidget {
             _Entry(
               icon: Icons.model_training_outlined,
               title: 'Model manager (M013)',
-              subtitle: 'Import local model files & inspect GGUF metadata',
+              subtitle: 'Download & connect LLM, Wake Word, ASR, VAD, TTS & Speaker models',
               onTap: () => _open(context, const ModelsScreen()),
             ),
             _Entry(

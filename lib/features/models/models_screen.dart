@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
 import '../../core/models/gguf_metadata.dart';
 import '../../core/models/local_runtime_policy.dart';
@@ -23,18 +24,27 @@ class ModelsScreen extends StatefulWidget {
 class _ModelsScreenState extends State<ModelsScreen> {
   final _store = ModelStore();
   final _llm = LocalLlmService.instance;
-  Future<Map<ModelRole, List<FileSystemEntity>>>? _files;
+  final _prefs = LocalRuntimePreferences.instance;
+  final _customUrlController = TextEditingController();
+
+  Map<ModelRole, List<FileSystemEntity>> _files = const {};
+  Set<String> _installedIds = const {};
+  final Map<ModelRole, String?> _selectedRoleIds = {};
   LocalRuntimeConfig? _config;
   DeviceSnapshot? _device;
   final Map<String, GgufMetadata> _metadata = {};
   final Map<String, RuntimeBudgetAssessment> _assessments = {};
   final Map<String, Future<int>> _fileSizeFutures = {};
-  String? _workingPath;
-  String? _status;
+
+  bool _loadingInventory = true;
   bool _savingConfig = false;
+  String? _workingPath;
   String? _selectedModelPath;
-  final _customUrlController = TextEditingController();
+  String? _status;
+  bool _statusIsError = false;
+
   String? _downloadingModelId;
+  String _downloadPhase = '';
   bool _cancelDownload = false;
   int _downloadReceivedBytes = 0;
   int _downloadTotalBytes = -1;
@@ -42,10 +52,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
   @override
   void initState() {
     super.initState();
-    _refresh();
-    _loadConfiguration();
-    _loadDeviceSnapshot();
-    _loadSelectedModel();
+    _loadAll();
   }
 
   @override
@@ -54,56 +61,73 @@ class _ModelsScreenState extends State<ModelsScreen> {
     super.dispose();
   }
 
-  void _refresh() {
+  void _setStatus(String message, {bool isError = false}) {
     if (!mounted) return;
-    setState(() => _files = _store.listFiles());
+    setState(() {
+      _status = message;
+      _statusIsError = isError;
+    });
+  }
+
+  Future<void> _loadAll() async {
+    await Future.wait([
+      _refreshInventory(),
+      _loadConfiguration(),
+      _loadDeviceSnapshot(),
+      _loadSelectedModels(),
+    ]);
+  }
+
+  Future<void> _refreshInventory() async {
+    try {
+      final files = await _store.listFiles();
+      final installed = await _store.listInstalledCatalogIds();
+      _fileSizeFutures.clear();
+      if (!mounted) return;
+      setState(() {
+        _files = files;
+        _installedIds = installed;
+        _loadingInventory = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _loadingInventory = false);
+      _setStatus('Model inventory failed: $error', isError: true);
+    }
   }
 
   Future<void> _loadConfiguration() async {
     try {
-      final value = await LocalRuntimePreferences.instance.read();
+      final value = await _prefs.read();
       if (mounted) setState(() => _config = value);
     } catch (error) {
-      if (mounted) setState(() => _status = 'Could not read local runtime preferences: $error');
+      _setStatus('Could not read local runtime preferences: $error', isError: true);
     }
   }
 
-
-  Future<void> _loadSelectedModel() async {
+  Future<void> _loadSelectedModels() async {
     try {
-      final value = await LocalRuntimePreferences.instance.readSelectedModelPath();
-      if (value != null && !await File(value).exists()) {
-        // A selected model can disappear after app data migration, manual
-        // cleanup, or a failed import rollback. Do not display a stale model
-        // as selectable and do not wait until inference to discover it.
-        await LocalRuntimePreferences.instance.clearSelectedModelPath();
-        if (mounted) {
-          setState(() {
-            _selectedModelPath = null;
-            _status = 'The previously selected model file is missing. Its selection was cleared; import the model again.';
-          });
-        }
-        return;
+      final llmPath = await _prefs.readSelectedModelPath();
+      String? validLlmPath = llmPath;
+      if (llmPath != null && !await File(llmPath).exists()) {
+        await _prefs.clearSelectedModelPath();
+        validLlmPath = null;
+        _setStatus('Previously selected local LLM file was missing and cleared.', isError: true);
       }
-      if (mounted) setState(() => _selectedModelPath = value);
-    } catch (error) {
-      if (mounted) setState(() => _status = 'Could not restore the selected local model: $error');
-    }
-  }
-
-  Future<void> _clearSelectedModel() async {
-    setState(() => _workingPath = _selectedModelPath ?? _llm.activePath ?? 'selection');
-    try {
-      await _llm.unload();
-      await LocalRuntimePreferences.instance.clearSelectedModelPath();
-      if (mounted) setState(() {
-        _selectedModelPath = null;
-        _status = 'Selected local model cleared. NORYX will not auto-load an LLM for text reasoning.';
+      final roleSelections = <ModelRole, String?>{};
+      for (final role in ModelRole.values) {
+        if (role == ModelRole.llm) continue;
+        roleSelections[role] = await _prefs.readSelectedRoleModel(role);
+      }
+      if (!mounted) return;
+      setState(() {
+        _selectedModelPath = validLlmPath;
+        _selectedRoleIds
+          ..clear()
+          ..addAll(roleSelections);
       });
     } catch (error) {
-      if (mounted) setState(() => _status = 'Could not clear selected model: $error');
-    } finally {
-      if (mounted) setState(() => _workingPath = null);
+      _setStatus('Could not restore selected models: $error', isError: true);
     }
   }
 
@@ -112,7 +136,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
       final value = await AndroidBridge().getDeviceInfo();
       if (mounted) setState(() => _device = value);
     } catch (error) {
-      if (mounted) setState(() => _status = 'Device resource information unavailable: $error');
+      _setStatus('Device resource information unavailable: $error', isError: true);
     }
   }
 
@@ -120,154 +144,131 @@ class _ModelsScreenState extends State<ModelsScreen> {
     setState(() => _savingConfig = true);
     try {
       final validated = value.validated();
-      await LocalRuntimePreferences.instance.save(validated);
-      if (mounted) setState(() {
-        _config = validated;
-        _status = 'Local runtime preferences saved on this device.';
-      });
+      await _prefs.save(validated);
+      if (mounted) setState(() => _config = validated);
+      _setStatus('Local runtime preferences saved on this device.');
     } catch (error) {
-      if (mounted) setState(() => _status = 'Preference save failed: $error');
+      _setStatus('Preference save failed: $error', isError: true);
     } finally {
       if (mounted) setState(() => _savingConfig = false);
     }
   }
 
-  Future<void> _import(ModelRole role) async {
-    setState(() => _status = 'Importing ${role.label.toLowerCase()} files…');
+  Future<void> _clearSelectedLlm() async {
+    setState(() => _workingPath = _selectedModelPath ?? _llm.activePath ?? 'selection');
     try {
-      final imported = await _store.importFiles(role);
-      if (!mounted) return;
-      setState(() => _status = imported.isEmpty
-          ? 'No files selected.'
-          : role == ModelRole.kws
-              ? 'Imported and structurally validated one KWS pack (${imported.length} files). SHA-256 is verified. ONNX runtime compatibility and detection accuracy remain unverified.'
-              : 'Imported ${imported.length} file(s). Integrity recorded; runtime compatibility and licensing still require review.');
-      _refresh();
+      await _llm.unload();
+      await _prefs.clearSelectedModelPath();
+      if (mounted) setState(() => _selectedModelPath = null);
+      _setStatus('Disconnected local LLM. File remains on disk; tap Connect to reuse it without re-downloading.');
     } catch (error) {
-      if (mounted) setState(() => _status = 'Import failed: $error');
+      _setStatus('Could not disconnect local LLM: $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _workingPath = null);
     }
   }
 
-  Future<void> _inspect(File file) async {
+  Future<void> _inspectGguf(File file) async {
     final path = file.path;
-    setState(() {
-      _workingPath = path;
-      _status = 'Reading GGUF metadata without loading tensor weights…';
-    });
+    setState(() => _workingPath = path);
+    _setStatus('Reading GGUF metadata without loading tensor weights…');
     try {
       if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
-        throw StateError('Model integrity check failed. Re-import this file before inspecting it.');
+        throw StateError('SHA-256 manifest check failed. Delete and re-download this model.');
       }
       final metadata = await GgufInspector.inspect(file);
-      // Header inspection is a file-local operation and must remain useful
-      // offline. Telemetry is a separate optional step; inference will still
-      // fail closed unless it can retrieve fresh memory/thermal data.
       DeviceSnapshot? device;
       RuntimeBudgetAssessment? assessment;
-      String status = 'GGUF header inspected. Model identity, architecture and declared licence are self-reported and unverified.';
+      var msg = 'GGUF header verified offline.';
       try {
         device = await AndroidBridge().getDeviceInfo();
-        final config = _config ?? await LocalRuntimePreferences.instance.read();
+        final config = _config ?? await _prefs.read();
         assessment = LocalRuntimePolicy.assess(
           device: device,
           metadata: metadata,
           contextSize: config.contextSize,
         );
-        status = assessment.accepted
-            ? 'GGUF metadata inspected. Current memory admission passed, but native compatibility and runtime allocation are not verified.'
-            : 'GGUF metadata inspected. Current memory admission is blocked: ${assessment.reason}';
-      } catch (telemetryError) {
-        status = 'GGUF metadata inspected offline. Android memory/thermal telemetry is unavailable (${telemetryError.runtimeType}); inference will fail closed until live telemetry is available.';
+        msg = assessment.accepted
+            ? 'GGUF verified & RAM admission PASSED. Ready for on-demand local reasoning.'
+            : 'GGUF verified, but RAM admission is blocked right now: ${assessment.reason}';
+      } catch (e) {
+        msg = 'GGUF verified offline; live Android telemetry unavailable (${e.runtimeType}).';
       }
       if (!mounted) return;
       setState(() {
-        _device = device;
+        _device = device ?? _device;
         _metadata[path] = metadata;
         if (assessment != null) {
           _assessments[path] = assessment;
         } else {
           _assessments.remove(path);
         }
-        _status = status;
       });
+      _setStatus(msg, isError: assessment != null && !assessment.accepted);
     } catch (error) {
-      if (mounted) setState(() => _status = 'Model inspection failed: $error');
+      _setStatus('Model inspection failed: $error', isError: true);
     } finally {
       if (mounted) setState(() => _workingPath = null);
     }
   }
 
-  Future<void> _selectForReasoning(File file) async {
-    setState(() {
-      _workingPath = file.path;
-      _status = 'Verifying the imported model and reading its bounded GGUF header…';
-    });
+  Future<void> _connectExistingGguf(File file, {String? displayName}) async {
+    setState(() => _workingPath = file.path);
+    _setStatus('Verifying ${displayName ?? p.basename(file.path)} and connecting…');
     try {
       if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
-        throw StateError('Model integrity check failed. Re-import this file before selecting it.');
+        throw StateError('SHA-256 integrity check failed. Delete and re-download this model.');
       }
       final metadata = await GgufInspector.inspect(file);
-      final config = _config ?? await LocalRuntimePreferences.instance.read();
+      final config = _config ?? await _prefs.read();
       if (metadata.tensorCount <= 0) {
-        throw StateError('This GGUF contains no tensors. Vocabulary-only and metadata-only files cannot be selected as a language model.');
+        throw StateError('This GGUF contains no tensors.');
       }
       if (metadata.contextLength == null || metadata.contextLength! < config.contextSize) {
-        throw StateError('The model metadata does not declare the configured ${config.contextSize}-token context window. Reduce the context setting or choose another model.');
+        throw StateError(
+          'Model context (${metadata.contextLength ?? 'unknown'}) is below your configured ${config.contextSize}-token window. Lower context size above.',
+        );
       }
       if (metadata.estimateKvCacheBytes(config.contextSize) == null) {
-        throw StateError('The GGUF attention metadata is insufficient for the current KV-cache safety estimate. This model cannot be selected by the current runtime policy.');
+        throw StateError('Insufficient GGUF attention metadata for KV-cache safety estimate.');
       }
-
-      // Model selection is metadata-only. Loading here would keep a large native
-      // model resident while the user is not asking it to reason. ChatScreen
-      // performs memory admission and loads the model only for a real request.
       if (_llm.isLoaded && _llm.activePath != file.path) await _llm.unload();
-      await LocalRuntimePreferences.instance.selectModelPath(file.path);
+      await _prefs.selectModelPath(file.path);
       if (!mounted) return;
       setState(() {
         _selectedModelPath = file.path;
         _metadata[file.path] = metadata;
-        _status = 'Selected for on-demand local reasoning. No model weights were loaded. RAM and thermal admission will be checked again immediately before inference.';
       });
+      _setStatus(
+        'Connected "${displayName ?? p.basename(file.path)}" for on-demand local reasoning (no re-download needed). Open Assistant to chat.',
+      );
     } catch (error) {
-      if (mounted) setState(() => _status = 'Model selection refused: $error');
+      _setStatus('Could not connect local model: $error', isError: true);
     } finally {
       if (mounted) setState(() => _workingPath = null);
     }
   }
 
-  Future<void> _unload() async {
-    setState(() {
-      _workingPath = _llm.activePath ?? 'runtime';
-      _status = 'Stopping inference and releasing native model resources…';
-    });
-    try {
-      await _llm.unload();
-      if (mounted) setState(() => _status = 'Local model unloaded.');
-    } catch (error) {
-      if (mounted) setState(() => _status = 'Model unload reported an error: $error');
-    } finally {
-      if (mounted) setState(() => _workingPath = null);
-    }
-  }
-
-  Future<void> _downloadModel({
+  Future<void> _downloadGguf({
     required String id,
     required String label,
     required String url,
+    List<String> fallbackUrls = const [],
     required String fileName,
   }) async {
     if (_downloadingModelId != null || _workingPath != null) return;
     setState(() {
       _downloadingModelId = id;
+      _downloadPhase = 'Downloading $label over HTTPS…';
       _cancelDownload = false;
       _downloadReceivedBytes = 0;
       _downloadTotalBytes = -1;
-      _status = 'Downloading $label over HTTPS…';
     });
+    _setStatus('Downloading $label over HTTPS… Keep NORYX open until complete.');
     try {
       final record = await _store.downloadGgufFromUrl(
         url: url,
+        fallbackUrls: fallbackUrls,
         fileName: fileName,
         isCancelled: () => _cancelDownload,
         onProgress: (received, total) {
@@ -280,45 +281,154 @@ class _ModelsScreenState extends State<ModelsScreen> {
       );
       final file = File(record.path);
       final metadata = await GgufInspector.inspect(file);
-      final config = _config ?? await LocalRuntimePreferences.instance.read();
+      final config = _config ?? await _prefs.read();
       var autoConnected = false;
       if (metadata.tensorCount > 0 &&
           metadata.contextLength != null &&
           metadata.contextLength! >= config.contextSize &&
           metadata.estimateKvCacheBytes(config.contextSize) != null) {
         if (_llm.isLoaded && _llm.activePath != file.path) await _llm.unload();
-        await LocalRuntimePreferences.instance.selectModelPath(file.path);
+        await _prefs.selectModelPath(file.path);
         autoConnected = true;
       }
       if (!mounted) return;
       setState(() {
         _metadata[file.path] = metadata;
-        if (autoConnected) {
-          _selectedModelPath = file.path;
-          _status =
-              'Downloaded, SHA-256 verified, and connected "$label" for on-demand local reasoning. Open Assistant to use it.';
-        } else {
-          _status =
-              'Downloaded and SHA-256 verified "$label". Tap "Inspect" or lower context size in Runtime settings to select it.';
-        }
+        if (autoConnected) _selectedModelPath = file.path;
       });
-      _refresh();
+      await _refreshInventory();
+      _setStatus(
+        autoConnected
+            ? 'Downloaded, SHA-256 verified, and connected "$label". Open Assistant to use it.'
+            : 'Downloaded "$label", but context (${metadata.contextLength}) did not match configured ${config.contextSize}. Lower context size and tap Connect.',
+        isError: !autoConnected,
+      );
     } catch (error) {
-      if (mounted) setState(() => _status = 'Model download failed: $error');
+      _setStatus('Download failed for "$label": $error', isError: true);
     } finally {
       if (mounted) {
         setState(() {
           _downloadingModelId = null;
+          _downloadPhase = '';
           _cancelDownload = false;
         });
       }
     }
   }
 
+  Future<void> _downloadRoleModel(ModelCatalogEntry entry) async {
+    if (_downloadingModelId != null || _workingPath != null) return;
+    setState(() {
+      _downloadingModelId = entry.id;
+      _downloadPhase = 'Connecting over HTTPS…';
+      _cancelDownload = false;
+      _downloadReceivedBytes = 0;
+      _downloadTotalBytes = entry.approxSizeBytes;
+    });
+    _setStatus('Downloading ${entry.name} (${entry.role.label}) over HTTPS…');
+    try {
+      await _store.downloadRolePack(
+        entry,
+        isCancelled: () => _cancelDownload,
+        onPhase: (phase) {
+          if (mounted) setState(() => _downloadPhase = phase);
+        },
+        onProgress: (received, total) {
+          if (!mounted) return;
+          setState(() {
+            _downloadReceivedBytes = received;
+            _downloadTotalBytes = total > 0 ? total : entry.approxSizeBytes;
+          });
+        },
+      );
+      await _prefs.selectRoleModel(entry.role, entry.id);
+      if (mounted) setState(() => _selectedRoleIds[entry.role] = entry.id);
+      await _refreshInventory();
+      final runtimeNote = entry.role == ModelRole.kws
+          ? 'Auto-connected to the Security Centre wake-word diagnostic.'
+          : 'SHA-256 verified and selected. Note: ${entry.role.label} inference runtime wiring is still pending.';
+      _setStatus('Downloaded and connected "${entry.name}". $runtimeNote');
+    } catch (error) {
+      _setStatus('Download failed for "${entry.name}": $error', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloadingModelId = null;
+          _downloadPhase = '';
+          _cancelDownload = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _connectExistingRoleModel(ModelCatalogEntry entry) async {
+    await _prefs.selectRoleModel(entry.role, entry.id);
+    if (mounted) setState(() => _selectedRoleIds[entry.role] = entry.id);
+    _setStatus('Connected "${entry.name}" (${entry.role.label}) locally — no re-download needed.');
+  }
+
+  Future<void> _deleteGguf(File file, String label) async {
+    setState(() => _workingPath = file.path);
+    try {
+      if (_llm.activePath == file.path) await _llm.unload();
+      if (_selectedModelPath == file.path) {
+        await _prefs.clearSelectedModelPath();
+        _selectedModelPath = null;
+      }
+      await _store.deleteGgufFile(p.basename(file.path));
+      _metadata.remove(file.path);
+      _assessments.remove(file.path);
+      await _refreshInventory();
+      _setStatus('Deleted "$label" from device storage.');
+    } catch (error) {
+      _setStatus('Could not delete "$label": $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _workingPath = null);
+    }
+  }
+
+  Future<void> _deleteRoleModel(ModelCatalogEntry entry) async {
+    setState(() => _workingPath = entry.id);
+    try {
+      await _store.deleteRoleEntry(entry);
+      if (_selectedRoleIds[entry.role] == entry.id) {
+        await _prefs.clearSelectedRoleModel(entry.role);
+        _selectedRoleIds[entry.role] = null;
+      }
+      await _refreshInventory();
+      _setStatus('Deleted "${entry.name}" (${entry.role.label}).');
+    } catch (error) {
+      _setStatus('Could not delete "${entry.name}": $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _workingPath = null);
+    }
+  }
+
+  Future<void> _unload() async {
+    setState(() => _workingPath = _llm.activePath ?? 'runtime');
+    try {
+      await _llm.unload();
+      _setStatus('Local model unloaded from RAM.');
+    } catch (error) {
+      _setStatus('Model unload reported an error: $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _workingPath = null);
+    }
+  }
+
+  File? _findLlmFileByName(String fileName) {
+    final roleFiles = _files[ModelRole.llm] ?? const [];
+    for (final entity in roleFiles.whereType<File>()) {
+      if (p.basename(entity.path).toLowerCase() == fileName.toLowerCase()) {
+        return entity;
+      }
+    }
+    return null;
+  }
+
   String _size(int bytes) => LocalRuntimePolicy.formatBytes(bytes);
 
-  Future<int> _fileSize(File file) =>
-      _fileSizeFutures.putIfAbsent(file.path, file.length);
+  Future<int> _fileSize(File file) => _fileSizeFutures.putIfAbsent(file.path, file.length);
 
   @override
   Widget build(BuildContext context) {
@@ -326,194 +436,108 @@ class _ModelsScreenState extends State<ModelsScreen> {
     return ValueListenableBuilder<String?>(
       valueListenable: _llm.activePathListenable,
       builder: (context, activePath, _) => Scaffold(
-      appBar: AppBar(
-        title: const Text('Model manager'),
-        actions: [
-          IconButton(tooltip: 'Refresh inventory', onPressed: _refresh, icon: const Icon(Icons.refresh)),
-          if (_llm.isLoaded) IconButton(tooltip: 'Unload model but keep it selected', onPressed: _unload, icon: const Icon(Icons.eject)),
-        ],
-      ),
-      body: _files == null || config == null
-          ? const Center(child: CircularProgressIndicator())
-          : FutureBuilder<Map<ModelRole, List<FileSystemEntity>>>(
-              future: _files,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState != ConnectionState.done) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                if (snapshot.hasError) {
-                  return Center(child: Text('Model inventory failed: ${snapshot.error}'));
-                }
-                final files = snapshot.data ?? const {};
-                return ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    _runtimeCard(config),
+        appBar: AppBar(
+          title: const Text('Model manager'),
+          actions: [
+            IconButton(tooltip: 'Refresh inventory', onPressed: _loadAll, icon: const Icon(Icons.refresh)),
+            if (_llm.isLoaded)
+              IconButton(
+                tooltip: 'Unload model from RAM',
+                onPressed: _unload,
+                icon: const Icon(Icons.eject),
+              ),
+          ],
+        ),
+        body: _loadingInventory || config == null
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  if (_status != null) ...[
+                    _statusBanner(_status!, isError: _statusIsError),
                     const SizedBox(height: 12),
-                    _resourceCard(),
-                    const SizedBox(height: 12),
-                    _downloadCatalogCard(),
-                    const SizedBox(height: 12),
-                    _safetyBoundariesCard(),
-                    if (_selectedModelPath != null) ...[
-                      const SizedBox(height: 10),
-                      Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Row(children: [
-                            const Icon(Icons.offline_bolt_outlined, color: NoryxTheme.cyan),
-                            const SizedBox(width: 10),
-                            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                              const Text('ON-DEMAND LOCAL MODEL', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 11)),
-                              Text(_selectedModelPath!.split(Platform.pathSeparator).last, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11)),
-                              const Text('No weights remain loaded while idle. RAM/thermal checks run before each inference.', style: TextStyle(color: NoryxTheme.muted, fontSize: 10)),
-                            ])),
-                            TextButton(onPressed: _workingPath == null ? _clearSelectedModel : null, child: const Text('Clear')),
-                          ]),
-                        ),
-                      ),
-                    ],
-                    if (_status != null) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(12)),
-                        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          const Icon(Icons.info_outline, color: NoryxTheme.cyan, size: 18),
-                          const SizedBox(width: 10),
-                          Expanded(child: Text(_status!, style: const TextStyle(height: 1.4))),
-                        ]),
-                      ),
-                    ],
-                    const SizedBox(height: 16),
-                    Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(14)),
-                      child: const Text(
-                        'Model files are never downloaded by NORYX. Import weights you obtained yourself. GGUF inspection reads only a bounded metadata header. Displayed model identity, version and license are self-declared metadata, not verified provenance or legal permission. A valid header and SHA-256 match do not prove model quality, license rights, tokenizer suitability or successful runtime compatibility.',
-                        style: TextStyle(height: 1.4, color: NoryxTheme.muted),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    ...ModelRole.values.map((role) {
-                      final roleFiles = files[role] ?? const [];
-                      final ggufFiles = roleFiles.whereType<File>().where((file) => file.path.toLowerCase().endsWith('.gguf')).toList();
-                      return Card(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Column(children: [
-                            ListTile(
-                              leading: Icon(role == ModelRole.llm ? Icons.psychology_outlined : Icons.model_training_outlined, color: NoryxTheme.cyan),
-                              title: Text(role.label),
-                              subtitle: Text(
-                                roleFiles.isEmpty
-                                    ? role == ModelRole.kws
-                                        ? 'Not imported · select one 5-file Zipformer2 pack'
-                                        : 'Not imported'
-                                    : role == ModelRole.kws
-                                        ? 'Active pack: ${roleFiles.length} files · structure checked, native runtime unverified'
-                                        : '${roleFiles.length} file(s) imported · compatibility unverified',
-                              ),
-                              trailing: IconButton(tooltip: role == ModelRole.kws ? 'Replace active KWS pack' : 'Import model files', onPressed: _workingPath == null ? () => _import(role) : null, icon: const Icon(Icons.file_upload_outlined)),
-                            ),
-                            if (role == ModelRole.kws)
-                              const Padding(
-                                padding: EdgeInsets.fromLTRB(16, 0, 16, 12),
-                                child: Align(
-                                  alignment: Alignment.centerLeft,
-                                  child: Text(
-                                    'Select exactly five files together: encoder*.onnx, decoder*.onnx, joiner*.onnx, tokens.txt and model-tokenized keywords.txt. Import replaces the active pack only after file/hash/keyword validation. Do not select a ZIP, test audio, README or extra models.',
-                                    style: TextStyle(fontSize: 11, height: 1.4, color: NoryxTheme.muted),
-                                  ),
-                                ),
-                              ),
-                            if (role == ModelRole.llm && ggufFiles.isNotEmpty)
-                              Padding(
-                                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                                child: Column(children: [
-                                ...ggufFiles.map((file) => _modelFileCard(file, activePath)),
-                              ]),
-                              ),
-                          ]),
-                        ),
-                      );
-                    }),
                   ],
-                );
-              },
-            ),
+                  _connectedSummaryCard(activePath),
+                  const SizedBox(height: 12),
+                  _resourceCard(),
+                  const SizedBox(height: 12),
+                  _runtimeCard(config),
+                  const SizedBox(height: 12),
+                  _llmCatalogCard(),
+                  const SizedBox(height: 12),
+                  _roleCatalogCard(
+                    role: ModelRole.kws,
+                    badge: 'DIAGNOSTIC LIVE',
+                    badgeColor: Colors.greenAccent,
+                    subtitle:
+                        'Downloads, verifies SHA-256, extracts the 5 Zipformer2 files, and connects automatically to Security Centre → Start wake test.',
+                  ),
+                  const SizedBox(height: 12),
+                  _roleCatalogCard(
+                    role: ModelRole.speaker,
+                    badge: 'PERSONALIZATION ONLY',
+                    badgeColor: Colors.orangeAccent,
+                    subtitle:
+                        'Speaker matching is NEVER authentication or call authorization. Model files download & verify via SpeakerModelPack; embedding runtime attachment is pending.',
+                  ),
+                  const SizedBox(height: 12),
+                  _roleCatalogCard(
+                    role: ModelRole.asr,
+                    badge: 'RUNTIME WIRING PENDING',
+                    badgeColor: NoryxTheme.muted,
+                    subtitle:
+                        'Multilingual offline speech-to-text (English, Hindi, Marathi, Hinglish). Files download & SHA-256 verify inside NORYX.',
+                  ),
+                  const SizedBox(height: 12),
+                  _roleCatalogCard(
+                    role: ModelRole.vad,
+                    badge: 'RUNTIME WIRING PENDING',
+                    badgeColor: NoryxTheme.muted,
+                    subtitle:
+                        'Detects speech start/end locally so ASR runs only when someone speaks.',
+                  ),
+                  const SizedBox(height: 12),
+                  _roleCatalogCard(
+                    role: ModelRole.tts,
+                    badge: 'RUNTIME WIRING PENDING',
+                    badgeColor: NoryxTheme.muted,
+                    subtitle:
+                        'Offline neural voices (English & Hindi). Note: no official Marathi Piper voice exists in sherpa-onnx releases yet.',
+                  ),
+                  const SizedBox(height: 12),
+                  _safetyBoundariesCard(),
+                ],
+              ),
       ),
     );
   }
 
-  Widget _runtimeCard(LocalRuntimeConfig config) => Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Row(children: [Icon(Icons.tune, color: NoryxTheme.cyan), SizedBox(width: 9), Text('LOCAL INFERENCE POLICY', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1.1))]),
-            const SizedBox(height: 8),
-            const Text('Conservative defaults. Preferences apply to the next model load.', style: TextStyle(color: NoryxTheme.muted, fontSize: 12)),
-            const SizedBox(height: 12),
-            _settingDropdown<int>(
-              label: 'Context window',
-              value: config.contextSize,
-              values: const [512, 1024, 2048, 4096],
-              labelFor: (value) => '$value tokens',
-              onChanged: (value) => _saveConfig(config.copyWith(contextSize: value)),
+  Widget _statusBanner(String text, {required bool isError}) => Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: isError ? Colors.red.withValues(alpha: 0.14) : NoryxTheme.surfaceAlt,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: isError ? Colors.redAccent.withValues(alpha: 0.6) : NoryxTheme.cyan.withValues(alpha: 0.4),
+          ),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              isError ? Icons.error_outline : Icons.check_circle_outline,
+              color: isError ? Colors.redAccent : NoryxTheme.cyan,
+              size: 18,
             ),
-            _settingDropdown<int>(
-              label: 'CPU threads',
-              value: config.threadCount,
-              values: const [0, 1, 2, 3, 4],
-              labelFor: (value) => value == 0 ? 'Automatic (recommended)' : '$value threads',
-              onChanged: (value) => _saveConfig(config.copyWith(threadCount: value)),
-            ),
-            _settingDropdown<int>(
-              label: 'Maximum response tokens',
-              value: config.maxTokens,
-              values: const [128, 256, 384, 512],
-              labelFor: (value) => '$value tokens',
-              onChanged: (value) => _saveConfig(config.copyWith(maxTokens: value)),
-            ),
-            _settingDropdown<GpuMode>(
-              label: 'Inference backend',
-              value: config.gpuMode,
-              values: const [GpuMode.cpuOnly],
-              labelFor: (value) => 'CPU only (Vulkan pending verification)',
-              onChanged: (value) => _saveConfig(config.copyWith(gpuMode: value)),
-            ),
-            if (_savingConfig) const LinearProgressIndicator(minHeight: 2),
-            const SizedBox(height: 8),
-            Text('Vulkan offload is intentionally disabled for this milestone. Pub.dev\'s 0.2.6 changelog states that GGML_VULKAN is compiled into its native library and adds GPU detection. That is publisher documentation, not an independent audit of the resolved archive/.so or proof that this handset has a stable or faster Vulkan path. The publisher is marked unverified. Inspect the exact resolved archive, ABI-specific native libraries and symbols, then benchmark this handset for correctness, RAM, throughput, thermal behavior and battery before enabling GPU layers. Current GGUF metadata and memory estimates are advisory, not a benchmark or compatibility guarantee.', style: TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
-          ]),
+            const SizedBox(width: 10),
+            Expanded(child: SelectableText(text, style: const TextStyle(height: 1.4, fontSize: 12))),
+          ],
         ),
       );
 
-  Widget _settingDropdown<T>({
-    required String label,
-    required T value,
-    required List<T> values,
-    required String Function(T) labelFor,
-    required ValueChanged<T> onChanged,
-  }) => Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Row(children: [
-          Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
-          const SizedBox(width: 12),
-          DropdownButton<T>(
-            value: value,
-            items: values.map((item) => DropdownMenuItem<T>(value: item, child: Text(labelFor(item), style: const TextStyle(fontSize: 12)))).toList(),
-            onChanged: _savingConfig || _workingPath != null ? null : (item) { if (item != null) onChanged(item); },
-          ),
-        ]),
-      );
-
-  Widget _downloadCatalogCard() {
-    final device = _device;
-    final busy = _downloadingModelId != null;
-    final progress = _downloadTotalBytes > 0
-        ? (_downloadReceivedBytes / _downloadTotalBytes).clamp(0.0, 1.0)
-        : null;
+  Widget _connectedSummaryCard(String? activePath) {
+    final connectedLlmName = _selectedModelPath == null ? null : p.basename(_selectedModelPath!);
+    final inMemory = activePath != null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
@@ -521,77 +545,95 @@ class _ModelsScreenState extends State<ModelsScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'RECOMMENDED LOCAL MODELS (IN-APP DOWNLOAD)',
+              'CONNECTED MODELS',
               style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Icon(
+                  connectedLlmName != null ? Icons.check_circle : Icons.radio_button_unchecked,
+                  color: connectedLlmName != null ? Colors.greenAccent : NoryxTheme.muted,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        connectedLlmName ?? 'No Local LLM connected yet',
+                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+                      ),
+                      Text(
+                        connectedLlmName == null
+                            ? 'Tap Download & Connect on Qwen2.5 0.5B below.'
+                            : inMemory
+                                ? 'Loaded in RAM right now for inference.'
+                                : 'Connected on demand (0 MB RAM while idle; auto-loads in Assistant).',
+                        style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
+                      ),
+                    ],
+                  ),
+                ),
+                if (connectedLlmName != null)
+                  TextButton(
+                    onPressed: _workingPath == null ? _clearSelectedLlm : null,
+                    child: const Text('Disconnect'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Wake word: ${_installedIds.any((id) => id.startsWith("kws-")) || _installedIds.contains("__kws_active_custom__") ? "Connected" : "Not downloaded"}  ·  '
+              'Speaker: ${_selectedRoleIds[ModelRole.speaker] ?? "Not downloaded"}  ·  '
+              'ASR: ${_selectedRoleIds[ModelRole.asr] ?? "Not downloaded"}  ·  '
+              'VAD: ${_selectedRoleIds[ModelRole.vad] ?? "Not downloaded"}  ·  '
+              'TTS: ${_selectedRoleIds[ModelRole.tts] ?? "Not downloaded"}',
+              style: const TextStyle(color: NoryxTheme.muted, fontSize: 10, height: 1.35),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _llmCatalogCard() {
+    final device = _device;
+    final busy = _downloadingModelId != null;
+    final progress = _downloadTotalBytes > 0
+        ? (_downloadReceivedBytes / _downloadTotalBytes).clamp(0.0, 1.0)
+        : null;
+
+    // Also show any custom downloaded GGUF files not in the built-in catalog.
+    final catalogNames = kRecommendedGgufModels.map((m) => m.fileName.toLowerCase()).toSet();
+    final extraGgufs = (_files[ModelRole.llm] ?? const [])
+        .whereType<File>()
+        .where((f) =>
+            f.path.toLowerCase().endsWith('.gguf') &&
+            !catalogNames.contains(p.basename(f.path).toLowerCase()))
+        .toList();
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _sectionHeader(
+              'LOCAL LANGUAGE MODEL (LLM)',
+              badge: 'CPU RUNTIME LIVE',
+              badgeColor: Colors.greenAccent,
             ),
             const SizedBox(height: 6),
             const Text(
-              'Downloads run only when you tap Download (HTTPS only, never automatic). Each file is GGUF-validated, SHA-256 verified, and auto-connected for local Assistant reasoning.',
+              'Explicit tap-to-download over HTTPS (Hugging Face + verified ModelScope fallback). Once downloaded, NORYX shows Connected and never asks you to re-download.',
               style: TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35),
             ),
             const SizedBox(height: 10),
             for (final item in kRecommendedGgufModels)
-              Container(
-                margin: const EdgeInsets.only(bottom: 10),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(12)),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(item.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${_size(item.approxSizeBytes)} · ${item.license} · ${item.languages}',
-                      style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
-                    ),
-                    if (device != null) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        item.fitLabel(
-                          totalRamBytes: device.totalRamBytes,
-                          availableRamBytes: device.availableRamBytes,
-                        ),
-                        style: const TextStyle(color: NoryxTheme.cyan, fontSize: 10, fontWeight: FontWeight.w700),
-                      ),
-                    ],
-                    const SizedBox(height: 4),
-                    Text(item.summary, style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3)),
-                    const SizedBox(height: 8),
-                    if (_downloadingModelId == item.id) ...[
-                      LinearProgressIndicator(value: progress),
-                      const SizedBox(height: 6),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _downloadTotalBytes > 0
-                                  ? '${_size(_downloadReceivedBytes)} / ${_size(_downloadTotalBytes)} (${((progress ?? 0) * 100).toStringAsFixed(0)}%)'
-                                  : '${_size(_downloadReceivedBytes)} downloaded…',
-                              style: const TextStyle(fontSize: 11, color: NoryxTheme.muted),
-                            ),
-                          ),
-                          TextButton(
-                            onPressed: () => setState(() => _cancelDownload = true),
-                            child: const Text('Cancel'),
-                          ),
-                        ],
-                      ),
-                    ] else
-                      FilledButton.tonalIcon(
-                        onPressed: busy || _workingPath != null
-                            ? null
-                            : () => _downloadModel(
-                                  id: item.id,
-                                  label: item.name,
-                                  url: item.downloadUrl,
-                                  fileName: item.fileName,
-                                ),
-                        icon: const Icon(Icons.download_outlined, size: 16),
-                        label: const Text('Download & Connect'),
-                      ),
-                  ],
-                ),
-              ),
+              _llmItemCard(item, device: device, busy: busy, progress: progress),
+            for (final file in extraGgufs) _customGgufCard(file),
             const Divider(height: 16),
             const Text('Custom HTTPS GGUF link', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
             const SizedBox(height: 6),
@@ -605,26 +647,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            if (_downloadingModelId == 'custom') ...[
-              LinearProgressIndicator(value: progress),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _downloadTotalBytes > 0
-                          ? '${_size(_downloadReceivedBytes)} / ${_size(_downloadTotalBytes)}'
-                          : '${_size(_downloadReceivedBytes)} downloaded…',
-                      style: const TextStyle(fontSize: 11, color: NoryxTheme.muted),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () => setState(() => _cancelDownload = true),
-                    child: const Text('Cancel'),
-                  ),
-                ],
-              ),
-            ] else
+            if (_downloadingModelId == 'custom')
+              _progressRow(progress)
+            else
               OutlinedButton.icon(
                 onPressed: busy || _workingPath != null
                     ? null
@@ -632,13 +657,13 @@ class _ModelsScreenState extends State<ModelsScreen> {
                         final rawUrl = _customUrlController.text.trim();
                         final parsed = Uri.tryParse(rawUrl);
                         if (parsed == null || parsed.scheme != 'https' || parsed.pathSegments.isEmpty) {
-                          setState(() => _status = 'Enter a valid https:// link ending in .gguf.');
+                          _setStatus('Enter a valid https:// link ending in .gguf.', isError: true);
                           return;
                         }
                         final name = parsed.pathSegments.last.isNotEmpty
                             ? parsed.pathSegments.last
                             : 'custom-model.gguf';
-                        _downloadModel(
+                        _downloadGguf(
                           id: 'custom',
                           label: name,
                           url: rawUrl,
@@ -654,6 +679,454 @@ class _ModelsScreenState extends State<ModelsScreen> {
     );
   }
 
+  Widget _llmItemCard(
+    RecommendedGgufModel item, {
+    required DeviceSnapshot? device,
+    required bool busy,
+    required double? progress,
+  }) {
+    final existingFile = _findLlmFileByName(item.fileName);
+    final isDownloaded = existingFile != null;
+    final isConnected = isDownloaded &&
+        _selectedModelPath != null &&
+        p.normalize(_selectedModelPath!) == p.normalize(existingFile.path);
+    final isDownloading = _downloadingModelId == item.id;
+    final metadata = existingFile != null ? _metadata[existingFile.path] : null;
+    final assessment = existingFile != null ? _assessments[existingFile.path] : null;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: NoryxTheme.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        border: isConnected
+            ? Border.all(color: Colors.greenAccent.withValues(alpha: 0.5))
+            : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(item.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+              ),
+              if (isConnected)
+                _miniChip('CONNECTED', Colors.greenAccent)
+              else if (isDownloaded)
+                _miniChip('DOWNLOADED', NoryxTheme.cyan),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${_size(item.approxSizeBytes)} · ${item.license} · ${item.languages}',
+            style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
+          ),
+          if (device != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              item.fitLabel(
+                totalRamBytes: device.totalRamBytes,
+                availableRamBytes: device.availableRamBytes,
+              ),
+              style: const TextStyle(color: NoryxTheme.cyan, fontSize: 10, fontWeight: FontWeight.w700),
+            ),
+          ],
+          const SizedBox(height: 4),
+          Text(item.summary, style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3)),
+          if (metadata != null) ...[
+            const SizedBox(height: 6),
+            _ReportLine('GGUF', 'v${metadata.version} · ${metadata.architecture ?? "?"} · ${metadata.quantizationLabel} · ctx ${metadata.contextLength ?? "?"}'),
+          ],
+          if (assessment != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              assessment.accepted ? 'RAM check: PASS' : 'RAM check: BLOCKED (${assessment.reason})',
+              style: TextStyle(
+                color: assessment.accepted ? Colors.greenAccent : Colors.orangeAccent,
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          if (isDownloading)
+            _progressRow(progress)
+          else if (isConnected)
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: busy || _workingPath != null ? null : () => _inspectGguf(existingFile),
+                  icon: const Icon(Icons.fact_check_outlined, size: 16),
+                  label: const Text('Inspect'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: busy || _workingPath != null ? null : _clearSelectedLlm,
+                  icon: const Icon(Icons.link_off, size: 16),
+                  label: const Text('Disconnect'),
+                ),
+                TextButton.icon(
+                  onPressed: busy || _workingPath != null ? null : () => _deleteGguf(existingFile, item.name),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            )
+          else if (isDownloaded)
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: busy || _workingPath != null
+                      ? null
+                      : () => _connectExistingGguf(existingFile, displayName: item.name),
+                  icon: const Icon(Icons.offline_bolt_outlined, size: 16),
+                  label: const Text('Connect'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: busy || _workingPath != null ? null : () => _inspectGguf(existingFile),
+                  icon: const Icon(Icons.fact_check_outlined, size: 16),
+                  label: const Text('Inspect'),
+                ),
+                TextButton.icon(
+                  onPressed: busy || _workingPath != null ? null : () => _deleteGguf(existingFile, item.name),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            )
+          else
+            FilledButton.tonalIcon(
+              onPressed: busy || _workingPath != null
+                  ? null
+                  : () => _downloadGguf(
+                        id: item.id,
+                        label: item.name,
+                        url: item.downloadUrl,
+                        fallbackUrls: item.fallbackUrls,
+                        fileName: item.fileName,
+                      ),
+              icon: const Icon(Icons.download_outlined, size: 16),
+              label: const Text('Download & Connect'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _customGgufCard(File file) {
+    final name = p.basename(file.path);
+    final isConnected = _selectedModelPath != null &&
+        p.normalize(_selectedModelPath!) == p.normalize(file.path);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: NoryxTheme.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        border: isConnected ? Border.all(color: Colors.greenAccent.withValues(alpha: 0.5)) : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12))),
+              _miniChip(isConnected ? 'CONNECTED' : 'DOWNLOADED', isConnected ? Colors.greenAccent : NoryxTheme.cyan),
+            ],
+          ),
+          FutureBuilder<int>(
+            future: _fileSize(file),
+            builder: (context, snap) => Text(
+              snap.hasData ? _size(snap.data!) : 'Reading size…',
+              style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            children: [
+              if (!isConnected)
+                FilledButton.tonalIcon(
+                  onPressed: _workingPath != null ? null : () => _connectExistingGguf(file),
+                  icon: const Icon(Icons.offline_bolt_outlined, size: 16),
+                  label: const Text('Connect'),
+                ),
+              OutlinedButton.icon(
+                onPressed: _workingPath != null ? null : () => _inspectGguf(file),
+                icon: const Icon(Icons.fact_check_outlined, size: 16),
+                label: const Text('Inspect'),
+              ),
+              TextButton.icon(
+                onPressed: _workingPath != null ? null : () => _deleteGguf(file, name),
+                icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _roleCatalogCard({
+    required ModelRole role,
+    required String badge,
+    required Color badgeColor,
+    required String subtitle,
+  }) {
+    final entries = catalogEntriesForRole(role);
+    final busy = _downloadingModelId != null;
+    final progress = _downloadTotalBytes > 0
+        ? (_downloadReceivedBytes / _downloadTotalBytes).clamp(0.0, 1.0)
+        : null;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _sectionHeader(role.label.toUpperCase(), badge: badge, badgeColor: badgeColor),
+            const SizedBox(height: 6),
+            Text(subtitle, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
+            const SizedBox(height: 10),
+            for (final entry in entries)
+              _roleItemCard(entry, busy: busy, progress: progress),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _roleItemCard(
+    ModelCatalogEntry entry, {
+    required bool busy,
+    required double? progress,
+  }) {
+    final isDownloaded = _installedIds.contains(entry.id);
+    final isConnected = isDownloaded &&
+        (entry.role == ModelRole.kws || _selectedRoleIds[entry.role] == entry.id);
+    final isDownloading = _downloadingModelId == entry.id;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: NoryxTheme.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        border: isConnected
+            ? Border.all(color: Colors.greenAccent.withValues(alpha: 0.45))
+            : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(entry.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+              ),
+              if (isConnected)
+                _miniChip('CONNECTED', Colors.greenAccent)
+              else if (isDownloaded)
+                _miniChip('DOWNLOADED', NoryxTheme.cyan),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${_size(entry.approxSizeBytes)} · ${entry.license} · ${entry.languages}',
+            style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
+          ),
+          const SizedBox(height: 4),
+          Text(entry.summary, style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3)),
+          const SizedBox(height: 8),
+          if (isDownloading)
+            _progressRow(progress)
+          else if (isConnected)
+            Wrap(
+              spacing: 8,
+              children: [
+                _miniChip(
+                  entry.role == ModelRole.kws
+                      ? 'READY IN SECURITY CENTRE'
+                      : 'SHA-256 VERIFIED · STORED',
+                  Colors.greenAccent,
+                ),
+                TextButton.icon(
+                  onPressed: busy || _workingPath != null ? null : () => _deleteRoleModel(entry),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            )
+          else if (isDownloaded)
+            Wrap(
+              spacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: busy || _workingPath != null ? null : () => _connectExistingRoleModel(entry),
+                  icon: const Icon(Icons.offline_bolt_outlined, size: 16),
+                  label: const Text('Connect'),
+                ),
+                TextButton.icon(
+                  onPressed: busy || _workingPath != null ? null : () => _deleteRoleModel(entry),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            )
+          else
+            FilledButton.tonalIcon(
+              onPressed: busy || _workingPath != null ? null : () => _downloadRoleModel(entry),
+              icon: const Icon(Icons.download_outlined, size: 16),
+              label: const Text('Download & Connect'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _progressRow(double? progress) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (_downloadPhase.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(_downloadPhase, style: const TextStyle(fontSize: 10, color: NoryxTheme.cyan)),
+            ),
+          LinearProgressIndicator(value: progress),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _downloadTotalBytes > 0
+                      ? '${_size(_downloadReceivedBytes)} / ${_size(_downloadTotalBytes)} (${((progress ?? 0) * 100).toStringAsFixed(0)}%)'
+                      : '${_size(_downloadReceivedBytes)} downloaded…',
+                  style: const TextStyle(fontSize: 11, color: NoryxTheme.muted),
+                ),
+              ),
+              TextButton(
+                onPressed: () => setState(() => _cancelDownload = true),
+                child: const Text('Cancel'),
+              ),
+            ],
+          ),
+        ],
+      );
+
+  Widget _sectionHeader(String title, {required String badge, required Color badgeColor}) => Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              style: const TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800),
+            ),
+          ),
+          _miniChip(badge, badgeColor),
+        ],
+      );
+
+  Widget _miniChip(String label, Color color) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: color.withValues(alpha: 0.45)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(color: color, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 0.4),
+        ),
+      );
+
+  Widget _runtimeCard(LocalRuntimeConfig config) => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(children: [
+                Icon(Icons.tune, color: NoryxTheme.cyan),
+                SizedBox(width: 9),
+                Text('LOCAL INFERENCE POLICY', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1.1)),
+              ]),
+              const SizedBox(height: 8),
+              const Text(
+                'Conservative defaults. Preferences apply to the next model load.',
+                style: TextStyle(color: NoryxTheme.muted, fontSize: 12),
+              ),
+              const SizedBox(height: 12),
+              _settingDropdown<int>(
+                label: 'Context window',
+                value: config.contextSize,
+                values: const [512, 1024, 2048, 4096],
+                labelFor: (value) => '$value tokens',
+                onChanged: (value) => _saveConfig(config.copyWith(contextSize: value)),
+              ),
+              _settingDropdown<int>(
+                label: 'CPU threads',
+                value: config.threadCount,
+                values: const [0, 1, 2, 3, 4],
+                labelFor: (value) => value == 0 ? 'Automatic (recommended)' : '$value threads',
+                onChanged: (value) => _saveConfig(config.copyWith(threadCount: value)),
+              ),
+              _settingDropdown<int>(
+                label: 'Maximum response tokens',
+                value: config.maxTokens,
+                values: const [128, 256, 384, 512],
+                labelFor: (value) => '$value tokens',
+                onChanged: (value) => _saveConfig(config.copyWith(maxTokens: value)),
+              ),
+              _settingDropdown<GpuMode>(
+                label: 'Inference backend',
+                value: config.gpuMode,
+                values: const [GpuMode.cpuOnly],
+                labelFor: (_) => 'CPU only (Vulkan library not bundled)',
+                onChanged: (value) => _saveConfig(config.copyWith(gpuMode: value)),
+              ),
+              if (_savingConfig) const LinearProgressIndicator(minHeight: 2),
+            ],
+          ),
+        ),
+      );
+
+  Widget _settingDropdown<T>({
+    required String label,
+    required T value,
+    required List<T> values,
+    required String Function(T) labelFor,
+    required ValueChanged<T> onChanged,
+  }) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Row(
+          children: [
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
+            const SizedBox(width: 12),
+            DropdownButton<T>(
+              value: value,
+              items: values
+                  .map((item) => DropdownMenuItem<T>(
+                        value: item,
+                        child: Text(labelFor(item), style: const TextStyle(fontSize: 12)),
+                      ))
+                  .toList(),
+              onChanged: _savingConfig || _workingPath != null
+                  ? null
+                  : (item) {
+                      if (item != null) onChanged(item);
+                    },
+            ),
+          ],
+        ),
+      );
+
   Widget _safetyBoundariesCard() => const Card(
         child: Padding(
           padding: EdgeInsets.all(14),
@@ -661,15 +1134,16 @@ class _ModelsScreenState extends State<ModelsScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'LOCAL MODEL SAFETY RESTRICTIONS',
+                'SAFETY & PRIVACY RESTRICTIONS',
                 style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800),
               ),
               SizedBox(height: 6),
               Text(
-                '• Text generation only: the local LLM cannot place calls, send SMS/emails, open apps, read contacts, or change settings.\n'
-                '• Hardware-guarded: RAM reserve and thermal checks block loading if Android is low on memory or overheating.\n'
-                '• Strict privacy: no silent Gemini cloud fallback, no background auto-downloads, and zero telemetry.\n'
-                '• GPU note: Vulkan GPU offload stays disabled (CPU-only verified) until benchmarked on your device.',
+                '• Zero automatic downloads: every file transfers only when you tap Download & Connect over HTTPS.\n'
+                '• SHA-256 verified before commit: mismatched or HTML/error payloads are rejected atomically.\n'
+                '• Text-only local LLM: no access to calls, SMS, email, contacts, apps, or settings.\n'
+                '• Speaker matching is personalization only — never authentication or call authorization.\n'
+                '• No silent Gemini cloud fallback and zero telemetry.',
                 style: TextStyle(color: Colors.white70, fontSize: 11, height: 1.45),
               ),
             ],
@@ -680,120 +1154,48 @@ class _ModelsScreenState extends State<ModelsScreen> {
   Widget _resourceCard() {
     final device = _device;
     if (device == null) {
-      return const Card(child: Padding(padding: EdgeInsets.all(14), child: Text('System memory and thermal information unavailable. Model loading will fail closed if Android cannot provide these readings.', style: TextStyle(color: NoryxTheme.muted, height: 1.4))));
+      return const Card(
+        child: Padding(
+          padding: EdgeInsets.all(14),
+          child: Text(
+            'System memory and thermal information unavailable. Model loading fails closed without live telemetry.',
+            style: TextStyle(color: NoryxTheme.muted, height: 1.4),
+          ),
+        ),
+      );
     }
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('CURRENT DEVICE BUDGET', style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800)),
-          const SizedBox(height: 8),
-          _ReportLine('Device', '${device.manufacturer} ${device.model}'),
-          _ReportLine('SoC', device.socModel),
-          _ReportLine('Device ABIs', device.supportedAbis.join(', ')),
-          _ReportLine('NORYX app process', device.is64BitProcess ? '64-bit process' : '32-bit or unverified'),
-          _ReportLine('CPU threads available to app', device.cpuCores.toString()),
-          _ReportLine('System RAM (kernel accessible)', _size(device.totalRamBytes)),
-          _ReportLine('Available system RAM', _size(device.availableRamBytes)),
-          _ReportLine('Android low-memory threshold', _size(device.memoryThresholdBytes)),
-          _ReportLine('Available internal storage', _size(device.freeStorageBytes)),
-          _ReportLine('Battery', device.batteryPercent < 0 ? 'Unavailable' : '${device.batteryPercent}%'),
-          _ReportLine('Android low-memory flag', device.lowMemory ? 'ACTIVE' : 'Not active'),
-          _ReportLine('Thermal state', device.thermalStatus ?? 'Not exposed'),
-          _ReportLine('OpenGL ES', device.glEsVersion ?? 'Not reported'),
-          _ReportLine(
-            'GPU Vulkan support',
-            device.vulkanHardwareLevel != null
-                ? 'Level ${device.vulkanHardwareLevel}${device.vulkanCompute ? " + compute" : ""} (libggml-vulkan not bundled; CPU-only)'
-                : 'Not reported (CPU-only)',
-          ),
-        ]),
-      ),
-    );
-  }
-
-  String _displayAuthorAndOrganization(GgufMetadata metadata) {
-    final values = [metadata.author, metadata.organization]
-        .whereType<String>()
-        .map((value) => value.trim())
-        .where((value) => value.isNotEmpty);
-    final display = values.join(' · ');
-    return display.isEmpty ? 'Not declared' : display;
-  }
-
-  Widget _modelFileCard(File file, String? activePath) {
-    final selected = _selectedModelPath == file.path;
-    final metadata = _metadata[file.path];
-    final assessment = _assessments[file.path];
-    final busy = _workingPath == file.path;
-    final active = activePath == file.path;
-    return Container(
-      margin: const EdgeInsets.only(top: 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(13)),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(file.uri.pathSegments.last, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
-        const SizedBox(height: 4),
-        if (selected)
-          const Padding(
-            padding: EdgeInsets.only(top: 4),
-            child: Text('SELECTED FOR ON-DEMAND LOCAL REASONING', style: TextStyle(color: NoryxTheme.cyan, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: .8)),
-          ),
-        if (active)
-          const Padding(
-            padding: EdgeInsets.only(top: 4),
-            child: Text('CURRENTLY ACTIVE IN MEMORY', style: TextStyle(color: Colors.orangeAccent, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: .8)),
-          ),
-        FutureBuilder<int>(
-          future: _fileSize(file),
-          builder: (context, snapshot) => Text(
-            snapshot.hasData ? _size(snapshot.data!) : 'File size ${snapshot.hasError ? 'unavailable' : 'reading…'}',
-            style: const TextStyle(color: NoryxTheme.muted, fontSize: 11),
-          ),
-        ),
-        if (metadata != null) ...[
-          const SizedBox(height: 8),
-          _ReportLine('Model', metadata.name?.trim().isNotEmpty == true ? metadata.name!.trim() : 'Not declared'),
-          _ReportLine('Architecture', metadata.architecture ?? 'Unknown'),
-          _ReportLine('GGUF container', 'v${metadata.version} · ${metadata.tensorCount} tensors'),
-          _ReportLine('Model version', metadata.modelVersion ?? 'Not declared'),
-          _ReportLine('Author / org', _displayAuthorAndOrganization(metadata)),
-          _ReportLine('Dominant tensor type', metadata.quantizationLabel),
-          _ReportLine('Declared license (unverified)', metadata.declaredLicense ?? metadata.licenseName ?? 'Not declared'),
-          if (metadata.licenseLink != null) _ReportLine('License link (unverified)', metadata.licenseLink!),
-          if (metadata.repositoryUrl != null) _ReportLine('Repository (unverified)', metadata.repositoryUrl!),
-          _ReportLine('Layers', metadata.blockCount?.toString() ?? 'Unknown'),
-          _ReportLine('Embedding', metadata.embeddingLength?.toString() ?? 'Unknown'),
-          _ReportLine('Training context', metadata.contextLength?.toString() ?? 'Not declared'),
-          if (metadata.homepageUrl != null) _ReportLine('Homepage (unverified)', metadata.homepageUrl!),
-        ],
-        if (assessment != null) ...[
-          const SizedBox(height: 6),
-          Text(assessment.accepted ? 'Current memory admission: PASS' : 'Current memory admission: BLOCKED', style: TextStyle(color: assessment.accepted ? Colors.greenAccent : Colors.orangeAccent, fontSize: 11, fontWeight: FontWeight.w700)),
-          Text(assessment.reason, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
-          for (final warning in assessment.warnings)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text('• $warning', style: const TextStyle(color: NoryxTheme.muted, fontSize: 10, height: 1.3)),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'HARDWARE & GPU BUDGET',
+              style: TextStyle(color: NoryxTheme.cyan, fontSize: 10, letterSpacing: 1.2, fontWeight: FontWeight.w800),
             ),
-          _ReportLine('Estimated peak native memory', _size(assessment.estimatedPeakBytes)),
-          _ReportLine('Reserved for Android/system', _size(assessment.requiredSystemReserveBytes)),
-          _ReportLine('Available after reserve', _size(assessment.availableAfterReserveBytes)),
-        ],
-        const SizedBox(height: 8),
-        Wrap(spacing: 8, children: [
-          OutlinedButton.icon(
-            onPressed: busy ? null : () => _inspect(file),
-            icon: const Icon(Icons.fact_check_outlined, size: 16),
-            label: const Text('Inspect'),
-          ),
-          FilledButton.tonalIcon(
-            onPressed: busy ? null : selected ? null : () => _selectForReasoning(file),
-            icon: busy ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)) : Icon(selected ? Icons.check_circle : Icons.radio_button_checked, size: 16),
-            label: Text(selected ? 'Selected' : 'Use for reasoning'),
-          ),
-        ]),
-      ]),
+            const SizedBox(height: 8),
+            _ReportLine('Device', '${device.manufacturer} ${device.model}'),
+            _ReportLine('SoC', device.socModel),
+            _ReportLine('ABIs', device.supportedAbis.join(', ')),
+            _ReportLine('Process', device.is64BitProcess ? '64-bit arm64' : '32-bit or unverified'),
+            _ReportLine('CPU threads', device.cpuCores.toString()),
+            _ReportLine('System RAM', _size(device.totalRamBytes)),
+            _ReportLine('Available RAM', _size(device.availableRamBytes)),
+            _ReportLine('Low-mem threshold', _size(device.memoryThresholdBytes)),
+            _ReportLine('Free storage', _size(device.freeStorageBytes)),
+            _ReportLine('Battery', device.batteryPercent < 0 ? 'Unavailable' : '${device.batteryPercent}%'),
+            _ReportLine('Thermal state', device.thermalStatus ?? 'Not exposed'),
+            _ReportLine('OpenGL ES', device.glEsVersion ?? 'Not reported'),
+            _ReportLine(
+              'GPU Vulkan',
+              device.vulkanHardwareLevel != null
+                  ? 'Level ${device.vulkanHardwareLevel}${device.vulkanCompute ? " + compute" : ""} (CPU-only: libggml-vulkan not bundled)'
+                  : 'Not reported (CPU-only)',
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -805,10 +1207,13 @@ class _ReportLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.only(bottom: 5),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SizedBox(width: 130, child: Text(label, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11))),
-          Expanded(child: Text(value, textAlign: TextAlign.end, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
-        ]),
+        padding: const EdgeInsets.only(bottom: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(width: 112, child: Text(label, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11))),
+            Expanded(child: Text(value, style: const TextStyle(fontSize: 11))),
+          ],
+        ),
       );
 }

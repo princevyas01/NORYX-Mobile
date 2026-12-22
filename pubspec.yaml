@@ -20,6 +20,7 @@ dependencies:
   permission_handler: ^13.1.1
   llama_flutter_android: 0.2.6
   sherpa_onnx: 2.0.4
+  archive: ^4.7.1
 
 dev_dependencies:
   flutter_test:

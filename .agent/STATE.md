@@ -3,29 +3,43 @@
 **Project:** NORYX Mobile (`com.noryx.mobile`)  
 **Canonical Workspace:** `E:\noryx\NORYX_WORK\canonical`  
 **Git Branch:** `integration/m0102-m017-completion`  
-**Physical Device Verified:** `realme RMX3853` (`RE606FL1`, Android `16` / API `36`, `SM7675`, `arm64-v8a`, ~7.1 GiB RAM)  
-**Updated:** 2026-12-21T22:57+05:30
+**Physical Device Verified:** `realme RMX3853` (`RE606FL1`, Android `16` / API `36`, `SM7675`, `arm64-v8a`, ~7.14 GiB RAM)  
+**Updated:** 2026-12-22T08:36+05:30
 
-## Verified Host & Build Status
+## Verified Host, Build & On-Device Status
 
-- `flutter analyze`: **0 errors, 0 warnings** (25 info lints)
-- `flutter test`: **164/164 passed**
+- `flutter analyze`: **0 errors, 0 warnings** (21 info lints)
+- `flutter test`: **167/167 passed** (including all-role catalog, HTTPS mirrors, `tar.bz2` extraction, and path-traversal rejection)
 - Overlay v1.6.1 contract tests: **243/243 passed**
-- `app-release.apk` (full release with `NoryxAccessibilityService`): `162,797,827` B · `v2+v3` RSA-4096 verified · 16 KB `zipalign` OK · SHA-256 `E74888B4D8F3955629F14F96CC55C322BCE731A2BCAF9CA97460476536DE75C3`
-- `app-diagnostic-no-accessibility.apk` (isolated diagnostic variant): `162,797,684` B · `v2+v3` RSA-4096 verified · 16 KB `zipalign` OK · SHA-256 `DDEEA5EEFAF865AD23EAB34534E56664E31DFFB03A8753BC62FD8165CD6B9C48`
+- `app-release.apk` (full release with `NoryxAccessibilityService` properly bound via `BIND_ACCESSIBILITY_SERVICE`): `126,424,767` B (`arm64-v8a`) · `v2+v3` RSA-4096 verified · 16 KB `zipalign` OK · SHA-256 `665CCFB9E53EF7D042BAE37C01A703A9AF2D295D6A5D5F6D765080D0E019E48E`
+- `app-diagnostic-no-accessibility.apk` (isolated diagnostic variant, **INSTALLED on `e5faa267`**): `126,424,767` B (`arm64-v8a`) · `v2+v3` RSA-4096 verified · 16 KB `zipalign` OK · SHA-256 `78EDF31A9883E1F7CEE0C88257716E684142461F1EE53C25956E77E5AEB986AA`
+- **Live install & launch verified on `e5faa267`:** `adb install -r` → `Success`; cold start `449 ms`; Impeller Vulkan active; zero crashes/ANRs.
 
-## Completed Changes Since Initial Device Launch
+## Key Changes (2026-12-22)
 
-1. Fixed missing `Scaffold` wrappers (eliminated giant red yellow-underlined text) on `noryx_model_manager_screen.dart`, `noryx_gemini_settings_screen.dart`, and `noryx_gmail_access_screen.dart`.
-2. Added **Permissions** and **Models** quick-setup buttons directly on `HomeScreen` (`rmx3853_v2_home.png` verified live on RMX3853).
-3. Added explicit user-initiated HTTPS GGUF downloader + verified catalog (`Qwen2.5 0.5B`, `1.5B`, `3B Instruct Q4_K_M`) with custom HTTPS link input, cancel support, HTTPS-only redirect validation, `text/html` rejection, GGUF header validation, SHA-256 verification, and auto-connect to `LocalLlmService`.
-4. Calibrated hardware-fit badges against live `totalRamBytes` / `availableRamBytes` using the exact `LocalRuntimePolicy` 20% (min 1.25 GiB) reserve so `Qwen2.5 0.5B` shows ready immediately on ~2.7 GiB free while `1.5B`/`3B` report exact free RAM needed.
-5. Added public Android OpenGL ES and Vulkan hardware-level telemetry in `MainActivity.kt`, `DeviceSnapshot`, and `ModelsScreen` (explicitly noting `libggml-vulkan.so` is not bundled in `llama_flutter_android 0.2.6`, so inference is CPU-only).
-6. Updated stale `"Gmail: Not implemented"` label in `DiagnosticsScreen`.
+1. **Root-caused "not connecting and downloading again and again":**
+   - `qwen2.5-0.5b-instruct-q4_k_m.gguf` was **already downloaded and connected** on the RMX3853, but the old catalog card unconditionally displayed `Download & Connect` with no `CONNECTED` / `DOWNLOADED` / `Connect` / `Delete` state and placed the status banner off-screen below the catalog.
+   - `Assistant` tab also had no connected-model indicator, and `noryx_app.dart` logged spurious `local_llm_generation_stop_requested (generationActive:false)` entries on every pause.
+2. **All-role in-app HTTPS model downloader (no manual import required in primary UI):**
+   - Added `archive: 4.7.1` (`BZip2Decoder` + `TarDecoder` streaming inside `Isolate.run` with zip-slip, symlink, hardlink, byte-limit, and file-count guards).
+   - Added verified HTTPS URLs and official SHA-256 digests across **all 6 roles** in `lib/core/models/recommended_model_catalog.dart`:
+     - **LLM:** Qwen2.5 0.5B, 1.5B, 3B Instruct Q4_K_M (Hugging Face primary + verified ModelScope HTTPS mirror fallback + custom HTTPS link).
+     - **Wake Word (`kws`):** `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2` (14.9 MiB, auto-extracts exact 5 files, validates via `KwsModelPack.inspect()`, auto-connects to Security Centre).
+     - **VAD (`vad`):** `silero_vad.int8.onnx` (208 KiB) & `silero_vad.onnx` (629 KiB).
+     - **ASR (`asr`):** `sherpa-onnx-whisper-tiny` & `whisper-base` multilingual (EN/HI/MR/Hinglish, extracts `int8` encoder/decoder + tokens only).
+     - **TTS (`tts`):** Piper EN Amy, Piper HI Rohan, Piper HI Priyamvada (`int8`), Kokoro EN v0.19 (`int8`). Transparently notes no official Marathi Piper TTS exists yet in `sherpa-onnx`.
+     - **Owner Voice (`speaker`):** WeSpeaker VoxCeleb CAM++, 3D-Speaker CAM++ ZH/EN, 3D-Speaker ERes2Net EN (atomic single-file replacement validated by `SpeakerModelPack.inspect()`; personalization only, NOT auth).
+3. **Caught Flutter Gradle artifact collision:** `flutter-apk/app-release.apk` is overwritten when building `diagNoAccessibility`. Always copy full release from `build/app/outputs/apk/release/app-release.apk` and verify `apkanalyzer manifest print`.
+4. **Live UI verified (`v3_home.png`, `v3_models_top.png`, `v3_models_llm.png`, `v3_models_roles.png`, `v3_models_roles2.png`, `v3_assistant.png`):**
+   - `CONNECTED MODELS` card shows green checkmark `qwen2.5-0.5b-instruct-q4_k_m.gguf` (on-demand, 0 MB RAM while idle).
+   - `HARDWARE & GPU BUDGET` displays `realme RMX3853`, `SM7675`, `arm64-v8a`, `7.14 GiB` RAM, `3.04 GiB` avail, `OpenGL ES 3.2`, `Vulkan Level 1 + compute (CPU-only)`.
+   - `Assistant` tab shows green `Local LLM connected: qwen2.5-0.5b-instruct-q4_k... >` banner.
 
-## Pending Physical Device Steps (Device Unplugged at 22:51)
+## Known Remaining Gaps (Be Honest!)
 
-1. Reconnect **realme RMX3853** over USB and run `adb install -r E:\noryx\NORYX_FINAL\artifacts\app-diagnostic-no-accessibility.apk` (or `app-release.apk`, tapping Allow on ColorOS `InstallGuideActivity`).
-2. Confirm updated **Model manager** shows OpenGL ES, Vulkan hardware level, and `Qwen2.5 0.5B` as ready now.
-3. Download `Qwen2.5 0.5B Instruct (Q4_K_M)` in-app and run an offline prompt in **Assistant** to benchmark tok/s, peak PSS, and thermal behavior.
-4. Grant Microphone/Notifications/Contacts/Camera in **Permissions** and test wake-word diagnostic, `BiometricPrompt`, torch, dialer/SMS composer, reminders, and SAF PDF/DOCX extraction.
+1. **Voice runtime wiring:** KWS diagnostic (`SherpaKwsWorker`) and local CPU LLM (`llama_flutter_android`) are wired; **VAD / Whisper ASR / Piper-Kokoro TTS / Speaker embedding extraction** are **NOT yet attached to live inference** (`NoryxSpeakerHooks.embeddingEngine`, `NoryxVoiceRuntimeRegistry.factory`). Downloading those models stores & SHA-256-verifies them ready for runtime integration.
+2. **Cosmetic layout wrap:** `"Inference backend"` label in `ModelsScreen._runtimeCard()` wraps awkwardly beside the wide CPU dropdown (`v3_models_llm.png`).
+3. **Live Qwen2.5 0.5B chat prompt:** Not yet observed to completion (user switched screens during automated tap test).
+4. **Dual SQLite DBs:** `noryx_local.db` (Flutter `sqflite`) and `noryx_workspace.db` (native `SQLiteOpenHelper`) remain separate.
+5. **Gmail OAuth:** Requires user's Google Cloud Android OAuth client + SHA-1 (`86:19:58:d1:b6:0a:9b:a5:c8:ba:27:0a:f3:f9:8a:05:ac:66b3:9b`).
+6. **Full `app-release.apk` install:** Requires user tapping **Allow** on ColorOS `InstallGuideActivity` prompt (Play Protect already returned `VERIFICATION_ALLOW`).

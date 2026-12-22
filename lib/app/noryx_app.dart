@@ -123,7 +123,9 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(LocalLlmService.instance.unload());
+    if (LocalLlmService.instance.hasActiveWork) {
+      unawaited(LocalLlmService.instance.unload());
+    }
     super.dispose();
   }
 
@@ -138,7 +140,9 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       // NORYX does not keep an LLM loaded for background inference.
-      unawaited(LocalLlmService.instance.unload());
+      if (LocalLlmService.instance.hasActiveWork) {
+        unawaited(LocalLlmService.instance.unload());
+      }
     }
   }
   final _pages = const [

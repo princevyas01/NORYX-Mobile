@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
 import '../../core/models/noryx_state.dart';
 import '../../core/services/action_router.dart';
@@ -9,6 +10,7 @@ import '../../core/services/gemini_service.dart';
 import '../../core/services/local_llm_service.dart';
 import '../../core/services/local_runtime_preferences.dart';
 import '../../core/theme/noryx_theme.dart';
+import '../models/models_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, this.initialCommand = ''});
@@ -23,15 +25,40 @@ class _ChatScreenState extends State<ChatScreen> {
   final _gemini = GeminiService();
   final _localLlm = LocalLlmService.instance;
   final _messages = <({bool user, String text})>[
-    (user: false, text: 'NORYX is ready. Deterministic local phone actions are available. Import and load a compatible GGUF in Model Manager for local text reasoning. Voice remains disabled in this build.'),
+    (user: false, text: 'NORYX is ready. Deterministic local phone actions work immediately. Download & connect a local GGUF in Model Manager for private text reasoning.'),
   ];
   bool _busy = false;
+  String? _selectedModelName;
 
   @override
-  void initState() { super.initState(); _input.text = widget.initialCommand; }
+  void initState() {
+    super.initState();
+    _input.text = widget.initialCommand;
+    LocalRuntimePreferences.instance.selectedModelPathListenable.addListener(_onSelectedModelChanged);
+    _refreshSelectedModel();
+  }
+
+  void _onSelectedModelChanged() {
+    final selected = LocalRuntimePreferences.instance.selectedModelPathListenable.value;
+    if (!mounted) return;
+    setState(() => _selectedModelName = selected == null ? null : p.basename(selected));
+  }
+
+  Future<void> _refreshSelectedModel() async {
+    try {
+      final selected = await LocalRuntimePreferences.instance.readSelectedModelPath();
+      if (!mounted) return;
+      setState(() => _selectedModelName = selected == null ? null : p.basename(selected));
+    } catch (_) {}
+  }
 
   @override
-  void dispose() { _input.dispose(); _gemini.close(); super.dispose(); }
+  void dispose() {
+    LocalRuntimePreferences.instance.selectedModelPathListenable.removeListener(_onSelectedModelChanged);
+    _input.dispose();
+    _gemini.close();
+    super.dispose();
+  }
 
   void _add(bool user, String text) {
     if (!mounted) return;
@@ -233,7 +260,51 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) => Column(children: [
-    Padding(padding: const EdgeInsets.fromLTRB(20, 18, 20, 12), child: Row(children: [const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('COMMAND', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)), SizedBox(height: 3), Text('Local actions first. No silent cloud fallback.', style: TextStyle(color: NoryxTheme.muted, fontSize: 12))])), Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(12)), child: const Icon(Icons.shield_outlined, color: NoryxTheme.cyan))])),
+    Padding(padding: const EdgeInsets.fromLTRB(20, 18, 20, 8), child: Row(children: [const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('COMMAND', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)), SizedBox(height: 3), Text('Local actions first. No silent cloud fallback.', style: TextStyle(color: NoryxTheme.muted, fontSize: 12))])), Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(12)), child: const Icon(Icons.shield_outlined, color: NoryxTheme.cyan))])),
+    Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () async {
+          await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen()));
+          await _refreshSelectedModel();
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: NoryxTheme.surfaceAlt,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: _selectedModelName != null
+                  ? Colors.greenAccent.withValues(alpha: 0.35)
+                  : NoryxTheme.cyan.withValues(alpha: 0.25),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                _selectedModelName != null ? Icons.check_circle_outline : Icons.download_outlined,
+                size: 16,
+                color: _selectedModelName != null ? Colors.greenAccent : NoryxTheme.cyan,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _selectedModelName != null
+                      ? 'Local LLM connected: $_selectedModelName (loads on demand)'
+                      : 'No local LLM connected · Tap to download inside NORYX',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+              ),
+              const Icon(Icons.chevron_right, size: 16, color: NoryxTheme.muted),
+            ],
+          ),
+        ),
+      ),
+    ),
+    const SizedBox(height: 6),
     Expanded(child: ListView.builder(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10), itemCount: _messages.length, itemBuilder: (context, index) {
       final message = _messages[index];
       return Align(alignment: message.user ? Alignment.centerRight : Alignment.centerLeft, child: Container(constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .86), margin: const EdgeInsets.only(bottom: 10), padding: const EdgeInsets.all(14), decoration: BoxDecoration(color: message.user ? const Color(0xFF17384A) : NoryxTheme.surface, borderRadius: BorderRadius.circular(16), border: Border.all(color: message.user ? NoryxTheme.cyan.withValues(alpha: .2) : Colors.white.withValues(alpha: .05))), child: SelectableText(message.text, style: const TextStyle(height: 1.4))));

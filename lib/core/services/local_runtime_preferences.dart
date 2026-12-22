@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models/local_runtime_policy.dart';
+import '../models/noryx_state.dart';
 
 class LocalRuntimeConfig {
   const LocalRuntimeConfig({
@@ -58,6 +60,7 @@ class LocalRuntimePreferences {
   static const _selectedModelKey = 'local_runtime_selected_model_path';
 
   final FlutterSecureStorage _storage = FlutterSecureStorage();
+  final ValueNotifier<String?> selectedModelPathListenable = ValueNotifier<String?>(null);
 
   Future<LocalRuntimeConfig> read() async {
     final context = int.tryParse((await _storage.read(key: _contextKey)) ?? '2048');
@@ -74,16 +77,45 @@ class LocalRuntimePreferences {
   Future<String?> readSelectedModelPath() async {
     final value = await _storage.read(key: _selectedModelKey);
     final path = value?.trim();
-    return path == null || path.isEmpty ? null : path;
+    final result = path == null || path.isEmpty ? null : path;
+    selectedModelPathListenable.value = result;
+    return result;
   }
 
   Future<void> selectModelPath(String path) async {
     final normalized = path.trim();
     if (normalized.isEmpty) throw ArgumentError('A model path cannot be empty.');
     await _storage.write(key: _selectedModelKey, value: normalized);
+    selectedModelPathListenable.value = normalized;
   }
 
-  Future<void> clearSelectedModelPath() => _storage.delete(key: _selectedModelKey);
+  Future<void> clearSelectedModelPath() async {
+    await _storage.delete(key: _selectedModelKey);
+    selectedModelPathListenable.value = null;
+  }
+
+  String _roleKey(ModelRole role) => 'local_runtime_selected_role_${role.name}';
+
+  Future<String?> readSelectedRoleModel(ModelRole role) async {
+    if (role == ModelRole.llm) return readSelectedModelPath();
+    final value = (await _storage.read(key: _roleKey(role)))?.trim();
+    return value == null || value.isEmpty ? null : value;
+  }
+
+  Future<void> selectRoleModel(ModelRole role, String id) async {
+    final normalized = id.trim();
+    if (normalized.isEmpty) throw ArgumentError('A model identifier cannot be empty.');
+    if (role == ModelRole.llm) {
+      await selectModelPath(normalized);
+      return;
+    }
+    await _storage.write(key: _roleKey(role), value: normalized);
+  }
+
+  Future<void> clearSelectedRoleModel(ModelRole role) {
+    if (role == ModelRole.llm) return clearSelectedModelPath();
+    return _storage.delete(key: _roleKey(role));
+  }
 
   Future<void> save(LocalRuntimeConfig config) async {
     final value = config.validated();

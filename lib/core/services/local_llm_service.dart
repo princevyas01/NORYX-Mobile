@@ -67,6 +67,7 @@ class LocalLlmService {
   final ValueNotifier<String?> activePathListenable = ValueNotifier<String?>(null);
   RuntimeLoadReport? _loadReport;
   Future<void> _operationTail = Future<void>.value();
+  bool _loading = false;
   bool _generating = false;
   int _invalidationEpoch = 0;
   Future<void>? _pendingNativeLoadSettlement;
@@ -75,6 +76,8 @@ class LocalLlmService {
   RuntimeLoadReport? get loadReport => _loadReport;
   bool get isLoaded => _controller != null;
   bool get isGenerating => _generating;
+  bool get hasActiveWork =>
+      _controller != null || _loading || _generating || _pendingNativeLoadSettlement != null;
 
   Future<T> _serialized<T>(Future<T> Function() operation) async {
     final previous = _operationTail;
@@ -144,6 +147,7 @@ class LocalLlmService {
         if (!assessment.accepted) throw StateError(assessment.reason);
 
         final controller = LlamaController();
+        _loading = true;
         const gpuName = 'CPU';
         // Unknown is not the same as unavailable: this exact native artifact
         // has not been audited for Vulkan symbols or on-device functionality.
@@ -248,6 +252,8 @@ class LocalLlmService {
           activePathListenable.value = null;
           _loadReport = null;
           rethrow;
+        } finally {
+          _loading = false;
         }
       });
   }

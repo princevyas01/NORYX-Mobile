@@ -1,3 +1,22 @@
+import 'noryx_state.dart';
+
+/// How a catalog entry is delivered and laid out inside app-private storage.
+enum ModelPackageFormat {
+  /// Single `.gguf` file stored in `models/llm/`.
+  gguf,
+
+  /// Single `.onnx` file stored in `models/<role>/` (atomic replace for speaker).
+  singleFile,
+
+  /// `.tar.bz2` archive containing a 5-file Zipformer2 KWS pack extracted into
+  /// `models/kws/active/` and validated by `KwsModelPack.inspect()`.
+  tarBz2KwsPack,
+
+  /// `.tar.bz2` archive for `asr` or `tts` extracted into `models/<role>/<id>/`
+  /// with strict zip-slip/size/symlink guards and optional file filtering.
+  tarBz2RolePack,
+}
+
 /// Verified direct-download GGUF catalog for explicit user-initiated downloads.
 ///
 /// SECURITY BOUNDARY:
@@ -12,6 +31,7 @@ class RecommendedGgufModel {
     required this.name,
     required this.fileName,
     required this.downloadUrl,
+    this.fallbackUrls = const [],
     required this.approxSizeBytes,
     required this.estimatedPeakRamBytes,
     required this.license,
@@ -23,11 +43,16 @@ class RecommendedGgufModel {
   final String name;
   final String fileName;
   final String downloadUrl;
+
+  /// Verified HTTPS mirrors hosting the same official model weights.
+  final List<String> fallbackUrls;
   final int approxSizeBytes;
   final int estimatedPeakRamBytes;
   final String license;
   final String languages;
   final String summary;
+
+  List<String> get allUrls => [downloadUrl, ...fallbackUrls];
 
   /// Computes a transparent hardware-fit badge against the live Android RAM
   /// snapshot using the same conservative 20% (min 1.25 GiB) system reserve
@@ -59,6 +84,56 @@ class RecommendedGgufModel {
   }
 }
 
+/// Verified catalog entry for non-LLM model roles (`kws`, `vad`, `asr`, `tts`, `speaker`).
+///
+/// Every URL, byte size, and SHA-256 digest below was verified directly against
+/// official `k2-fsa/sherpa-onnx` GitHub release metadata and `checksum.txt`.
+class ModelCatalogEntry {
+  const ModelCatalogEntry({
+    required this.id,
+    required this.role,
+    required this.name,
+    required this.fileName,
+    required this.format,
+    required this.downloadUrl,
+    this.fallbackUrls = const [],
+    required this.approxSizeBytes,
+    this.expectedSha256,
+    required this.license,
+    required this.languages,
+    required this.summary,
+    this.extractFileNames = const [],
+    this.extractIncludeDirs = const [],
+    this.maxExtractedBytes = 256 * 1024 * 1024,
+  });
+
+  final String id;
+  final ModelRole role;
+  final String name;
+
+  /// Canonical leaf filename on disk for single-file roles, or archive filename.
+  final String fileName;
+  final ModelPackageFormat format;
+  final String downloadUrl;
+  final List<String> fallbackUrls;
+  final int approxSizeBytes;
+
+  /// Optional lowercase hex SHA-256 verified before committing/extracting.
+  final String? expectedSha256;
+  final String license;
+  final String languages;
+  final String summary;
+
+  /// Exact leaf filenames to extract from tar.bz2 (when non-empty).
+  final List<String> extractFileNames;
+
+  /// Relative subdirectories to preserve inside the pack (e.g. `espeak-ng-data`).
+  final List<String> extractIncludeDirs;
+  final int maxExtractedBytes;
+
+  List<String> get allUrls => [downloadUrl, ...fallbackUrls];
+}
+
 const List<RecommendedGgufModel> kRecommendedGgufModels = [
   RecommendedGgufModel(
     id: 'qwen2.5-0.5b-q4km',
@@ -66,6 +141,9 @@ const List<RecommendedGgufModel> kRecommendedGgufModels = [
     fileName: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
     downloadUrl:
         'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    fallbackUrls: [
+      'https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    ],
     approxSizeBytes: 491400032,
     estimatedPeakRamBytes: 980 * 1024 * 1024,
     license: 'Apache-2.0',
@@ -79,7 +157,10 @@ const List<RecommendedGgufModel> kRecommendedGgufModels = [
     fileName: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
     downloadUrl:
         'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf',
-    approxSizeBytes: 1117320512,
+    fallbackUrls: [
+      'https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    ],
+    approxSizeBytes: 1117320736,
     estimatedPeakRamBytes: 1750 * 1024 * 1024,
     license: 'Apache-2.0',
     languages: 'English · Hindi · Hinglish · Multilingual',
@@ -92,6 +173,9 @@ const List<RecommendedGgufModel> kRecommendedGgufModels = [
     fileName: 'qwen2.5-3b-instruct-q4_k_m.gguf',
     downloadUrl:
         'https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf',
+    fallbackUrls: [
+      'https://modelscope.cn/models/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/master/qwen2.5-3b-instruct-q4_k_m.gguf',
+    ],
     approxSizeBytes: 2104932768,
     estimatedPeakRamBytes: 3000 * 1024 * 1024,
     license: 'Qwen Research (non-commercial — review license)',
@@ -100,3 +184,239 @@ const List<RecommendedGgufModel> kRecommendedGgufModels = [
         'Stronger reasoning, higher RAM/thermal usage. Close background apps on 7 GiB RAM devices.',
   ),
 ];
+
+/// Verified catalog for Wake Word, VAD, ASR, Neural TTS, and Owner Voice.
+const List<ModelCatalogEntry> kRecommendedRoleModels = [
+  // --- WAKE WORD (KWS) ---
+  ModelCatalogEntry(
+    id: 'kws-gigaspeech-3.3m-mobile',
+    role: ModelRole.kws,
+    name: 'Zipformer2 GigaSpeech 3.3M (Mobile EN)',
+    fileName: 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2',
+    format: ModelPackageFormat.tarBz2KwsPack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01-mobile.tar.bz2',
+    approxSizeBytes: 15667804,
+    expectedSha256: '2e6ac2577310bfa2f4b6b5fab0478b868c9d0b2cb2c51b3e13b50581b588864d',
+    license: 'Apache-2.0 (k2-fsa/sherpa-onnx)',
+    languages: 'English (open-vocabulary)',
+    summary:
+        'Lightweight 5.2 MiB streaming wake-word pack. Auto-connects directly to the Security Centre wake-word diagnostic.',
+    extractFileNames: [
+      'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
+      'decoder-epoch-12-avg-2-chunk-16-left-64.onnx',
+      'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
+      'tokens.txt',
+      'keywords.txt',
+    ],
+    maxExtractedBytes: 192 * 1024 * 1024,
+  ),
+
+  // --- VOICE ACTIVITY DETECTION (VAD) ---
+  ModelCatalogEntry(
+    id: 'vad-silero-int8',
+    role: ModelRole.vad,
+    name: 'Silero VAD (int8, ultra-light)',
+    fileName: 'silero_vad.int8.onnx',
+    format: ModelPackageFormat.singleFile,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.int8.onnx',
+    approxSizeBytes: 212860,
+    expectedSha256: 'c36d490aff5ab924ca6c7aeec4d8f6bd3d22db6fa17611b9c5b17eae58ac3a20',
+    license: 'MIT (Silero / sherpa-onnx)',
+    languages: 'Language-independent speech detection',
+    summary: 'Tiny 208 KiB quantized speech-boundary detector. Stored & SHA-256 verified.',
+  ),
+  ModelCatalogEntry(
+    id: 'vad-silero-fp32',
+    role: ModelRole.vad,
+    name: 'Silero VAD (FP32)',
+    fileName: 'silero_vad.onnx',
+    format: ModelPackageFormat.singleFile,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx',
+    approxSizeBytes: 643854,
+    expectedSha256: '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6',
+    license: 'MIT (Silero / sherpa-onnx)',
+    languages: 'Language-independent speech detection',
+    summary: 'Full-precision 629 KiB speech-boundary detector. Stored & SHA-256 verified.',
+  ),
+
+  // --- SPEECH RECOGNITION (ASR) ---
+  ModelCatalogEntry(
+    id: 'asr-whisper-tiny-int8',
+    role: ModelRole.asr,
+    name: 'Whisper Tiny Multilingual (int8)',
+    fileName: 'sherpa-onnx-whisper-tiny.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2',
+    approxSizeBytes: 116204861,
+    expectedSha256: 'c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1',
+    license: 'MIT (OpenAI Whisper / sherpa-onnx)',
+    languages: 'English · Hindi · Marathi · Hinglish',
+    summary:
+        'Extracts only int8 encoder/decoder + tokens (~104 MiB installed) to save storage. Fast multilingual offline ASR.',
+    extractFileNames: [
+      'tiny-encoder.int8.onnx',
+      'tiny-decoder.int8.onnx',
+      'tiny-tokens.txt',
+    ],
+    maxExtractedBytes: 256 * 1024 * 1024,
+  ),
+  ModelCatalogEntry(
+    id: 'asr-whisper-base-int8',
+    role: ModelRole.asr,
+    name: 'Whisper Base Multilingual (int8)',
+    fileName: 'sherpa-onnx-whisper-base.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2',
+    approxSizeBytes: 207557382,
+    expectedSha256: '911b2083efd7c0dca2ac3b358b75222660dc09fb716d64fbfc417ba6c99ff3de',
+    license: 'MIT (OpenAI Whisper / sherpa-onnx)',
+    languages: 'English · Hindi · Marathi · Hinglish',
+    summary:
+        'Higher accuracy on Hindi/Marathi/Hinglish than Tiny (~198 MiB archive). Extracts int8 files + tokens only.',
+    extractFileNames: [
+      'base-encoder.int8.onnx',
+      'base-decoder.int8.onnx',
+      'base-tokens.txt',
+    ],
+    maxExtractedBytes: 384 * 1024 * 1024,
+  ),
+
+  // --- NEURAL VOICE (TTS) ---
+  ModelCatalogEntry(
+    id: 'tts-piper-en-amy-int8',
+    role: ModelRole.tts,
+    name: 'Piper English US — Amy (low, int8)',
+    fileName: 'vits-piper-en_US-amy-low-int8.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-low-int8.tar.bz2',
+    approxSizeBytes: 21099246,
+    expectedSha256: '93070ac9fadf512e56c46bdd0c5d2ce96b424fdc4e683d560167410bd2c4df7d',
+    license: 'See bundled MODEL_CARD (Piper/sherpa-onnx)',
+    languages: 'English (US)',
+    summary: 'Compact 20 MiB neural voice pack including espeak-ng-data.',
+    extractFileNames: [
+      'en_US-amy-low.onnx',
+      'en_US-amy-low.onnx.json',
+      'tokens.txt',
+      'MODEL_CARD',
+    ],
+    extractIncludeDirs: ['espeak-ng-data'],
+    maxExtractedBytes: 128 * 1024 * 1024,
+  ),
+  ModelCatalogEntry(
+    id: 'tts-piper-hi-rohan-int8',
+    role: ModelRole.tts,
+    name: 'Piper Hindi — Rohan (medium, int8)',
+    fileName: 'vits-piper-hi_IN-rohan-medium-int8.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-rohan-medium-int8.tar.bz2',
+    approxSizeBytes: 21064499,
+    expectedSha256: 'b306822fe16516d3c882e070a7205d781524bd9e8f2d121c3da3e504afe20e05',
+    license: 'See bundled MODEL_CARD (Piper/sherpa-onnx)',
+    languages: 'Hindi (Devanagari)',
+    summary: 'Compact 20 MiB Hindi neural voice pack including espeak-ng-data.',
+    extractFileNames: [
+      'hi_IN-rohan-medium.onnx',
+      'hi_IN-rohan-medium.onnx.json',
+      'tokens.txt',
+      'MODEL_CARD',
+    ],
+    extractIncludeDirs: ['espeak-ng-data'],
+    maxExtractedBytes: 128 * 1024 * 1024,
+  ),
+  ModelCatalogEntry(
+    id: 'tts-piper-hi-priyamvada-int8',
+    role: ModelRole.tts,
+    name: 'Piper Hindi — Priyamvada (medium, int8)',
+    fileName: 'vits-piper-hi_IN-priyamvada-medium-int8.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-priyamvada-medium-int8.tar.bz2',
+    approxSizeBytes: 21097319,
+    expectedSha256: '2997c7bbc211e524af83dfdffe7712942f10bd76c079a526af2e09d1f36a92f2',
+    license: 'See bundled MODEL_CARD (Piper/sherpa-onnx)',
+    languages: 'Hindi (Devanagari)',
+    summary: 'Compact 20 MiB alternate Hindi neural voice pack including espeak-ng-data.',
+    extractFileNames: [
+      'hi_IN-priyamvada-medium.onnx',
+      'hi_IN-priyamvada-medium.onnx.json',
+      'tokens.txt',
+      'MODEL_CARD',
+    ],
+    extractIncludeDirs: ['espeak-ng-data'],
+    maxExtractedBytes: 128 * 1024 * 1024,
+  ),
+  ModelCatalogEntry(
+    id: 'tts-kokoro-en-int8',
+    role: ModelRole.tts,
+    name: 'Kokoro English v0.19 (int8, natural)',
+    fileName: 'kokoro-int8-en-v0_19.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2',
+    approxSizeBytes: 103248205,
+    expectedSha256: 'c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd',
+    license: 'Apache-2.0 (Kokoro / sherpa-onnx)',
+    languages: 'English (multi-speaker)',
+    summary:
+        'Higher-prosody English neural voice pack (98.5 MiB archive). No official Marathi Piper TTS exists in sherpa-onnx yet.',
+    maxExtractedBytes: 384 * 1024 * 1024,
+  ),
+
+  // --- OWNER VOICE VERIFICATION (SPEAKER) ---
+  ModelCatalogEntry(
+    id: 'speaker-wespeaker-campplus-en',
+    role: ModelRole.speaker,
+    name: 'WeSpeaker VoxCeleb CAM++ (16 kHz)',
+    fileName: 'wespeaker_en_voxceleb_CAM__.onnx',
+    format: ModelPackageFormat.singleFile,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx',
+    approxSizeBytes: 29281675,
+    expectedSha256: '00eddc01af58afef93d870df1138e41711619b4b7c1c505b48106ee003daa833',
+    license: 'Apache-2.0 (WeSpeaker / sherpa-onnx)',
+    languages: 'Speaker embedding (personalization only — NOT auth)',
+    summary:
+        'Recommended compact 27.9 MiB speaker embedding model. Validated via SpeakerModelPack; never grants authorization.',
+  ),
+  ModelCatalogEntry(
+    id: 'speaker-3dspeaker-campplus-zh-en',
+    role: ModelRole.speaker,
+    name: '3D-Speaker CAM++ Common Advanced (16 kHz)',
+    fileName: '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx',
+    format: ModelPackageFormat.singleFile,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx',
+    approxSizeBytes: 28281165,
+    expectedSha256: '53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b',
+    license: 'Apache-2.0 (3D-Speaker / sherpa-onnx)',
+    languages: 'Bilingual speaker embedding (personalization only)',
+    summary:
+        '27.0 MiB alternative speaker embedding model. Validated via SpeakerModelPack; cross-language HI/MR accuracy unverified.',
+  ),
+  ModelCatalogEntry(
+    id: 'speaker-3dspeaker-eres2net-en',
+    role: ModelRole.speaker,
+    name: '3D-Speaker ERes2Net VoxCeleb (16 kHz)',
+    fileName: '3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx',
+    format: ModelPackageFormat.singleFile,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx',
+    approxSizeBytes: 26485264,
+    expectedSha256: 'c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee',
+    license: 'Apache-2.0 (3D-Speaker / sherpa-onnx)',
+    languages: 'Speaker embedding (personalization only)',
+    summary:
+        '25.3 MiB ERes2Net speaker embedding model. Validated via SpeakerModelPack; cross-language HI/MR accuracy unverified.',
+  ),
+];
+
+List<ModelCatalogEntry> catalogEntriesForRole(ModelRole role) =>
+    kRecommendedRoleModels.where((entry) => entry.role == role).toList(growable: false);

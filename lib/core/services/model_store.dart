@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-import '../models/noryx_state.dart';
 import '../models/kws_model_pack.dart';
+import '../models/noryx_state.dart';
+import '../models/recommended_model_catalog.dart';
+import '../models/speaker_model_pack.dart';
 import 'gguf_inspector.dart';
 import 'runtime_journal.dart';
 
@@ -513,14 +517,18 @@ class ModelStore {
   /// and atomically commits into `models/llm/`. Never runs automatically.
   Future<ModelFileRecord> downloadGgufFromUrl({
     required String url,
+    List<String> fallbackUrls = const [],
     required String fileName,
     int maxBytes = 4 * 1024 * 1024 * 1024,
     void Function(int receivedBytes, int totalBytes)? onProgress,
     bool Function()? isCancelled,
   }) async {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
-      throw ArgumentError('Only valid https:// download links are allowed.');
+    final allUrls = [url, ...fallbackUrls];
+    for (final candidate in allUrls) {
+      final uri = Uri.tryParse(candidate.trim());
+      if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+        throw ArgumentError('Only valid https:// download links are allowed.');
+      }
     }
     final safeName = safeModelFileName(fileName);
     if (!safeName.toLowerCase().endsWith('.gguf')) {
@@ -533,70 +541,15 @@ class ModelStore {
     final backup = File('${destination.path}.bak');
     if (await temp.exists()) await temp.delete();
 
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 30)
-      ..idleTimeout = const Duration(seconds: 30);
-
     try {
-      var currentUri = uri;
-      HttpClientResponse? response;
-      for (var hop = 0; hop <= 6; hop++) {
-        final request = await client.getUrl(currentUri);
-        request.followRedirects = false;
-        final res = await request.close();
-        if (res.isRedirect && res.headers.value(HttpHeaders.locationHeader) != null) {
-          await res.drain<void>();
-          if (hop == 6) {
-            throw const HttpException('Too many HTTPS redirects during model download.');
-          }
-          final loc = res.headers.value(HttpHeaders.locationHeader)!;
-          final nextUri = currentUri.resolve(loc);
-          if (nextUri.scheme != 'https' || nextUri.host.isEmpty) {
-            throw HttpException('Refused insecure redirect to ${nextUri.scheme}://', uri: nextUri);
-          }
-          currentUri = nextUri;
-          continue;
-        }
-        response = res;
-        break;
-      }
-      if (response == null) {
-        throw HttpException('Download returned no HTTP response.', uri: currentUri);
-      }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException('Download failed with HTTP ${response.statusCode}.', uri: currentUri);
-      }
-      final contentType = response.headers.contentType?.mimeType.toLowerCase() ?? '';
-      if (contentType == 'text/html') {
-        throw const FormatException('Download URL returned an HTML webpage instead of a GGUF file.');
-      }
-      final contentLength = response.contentLength;
-      if (contentLength > maxBytes) {
-        throw StateError('Remote file exceeds the ${(maxBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GiB safety limit.');
-      }
-
-      final sink = temp.openWrite();
-      var received = 0;
-      var lastReported = 0;
-      try {
-        await for (final chunk in response) {
-          if (isCancelled?.call() == true) {
-            throw StateError('Download cancelled by user.');
-          }
-          received += chunk.length;
-          if (received > maxBytes) {
-            throw StateError('Downloaded file exceeded the safety size limit.');
-          }
-          sink.add(chunk);
-          if (received - lastReported >= 512 * 1024 || received == contentLength) {
-            lastReported = received;
-            onProgress?.call(received, contentLength);
-          }
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
+      final received = await _downloadHttpsToTemp(
+        urls: allUrls,
+        tempFile: temp,
+        maxBytes: maxBytes,
+        role: ModelRole.llm,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
 
       if (received < 24) {
         throw const FormatException('Downloaded file is too small to be a valid GGUF model.');
@@ -633,17 +586,714 @@ class ModelStore {
       try {
         await RuntimeJournal.instance.record('model_downloaded', {
           'role': 'llm',
+          'file': safeName,
           'bytes': received,
         });
       } catch (_) {}
       return record;
-    } catch (_) {
+    } catch (error) {
       if (await temp.exists()) {
         try { await temp.delete(); } catch (_) {}
       }
+      try {
+        await RuntimeJournal.instance.record('model_download_failed', {
+          'role': 'llm',
+          'file': safeName,
+          'errorType': error.runtimeType.toString(),
+        });
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Explicitly user-initiated HTTPS download, SHA-256 verification, safe
+  /// extraction (if `.tar.bz2`), and atomic commit for KWS/VAD/ASR/TTS/Speaker.
+  Future<List<ModelFileRecord>> downloadRolePack(
+    ModelCatalogEntry entry, {
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+    void Function(String phase)? onPhase,
+    bool Function()? isCancelled,
+  }) async {
+    for (final candidate in entry.allUrls) {
+      final uri = Uri.tryParse(candidate.trim());
+      if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+        throw ArgumentError('Only valid https:// download links are allowed.');
+      }
+    }
+    final safeName = safeModelFileName(entry.fileName);
+    final roleRoot = await _roleRootDirectory(entry.role);
+    final tempArchive = File(p.join(roleRoot.path, '.dl_${entry.id}_$safeName.part'));
+    if (await tempArchive.exists()) await tempArchive.delete();
+
+    try {
+      onPhase?.call('Downloading ${entry.name}…');
+      final received = await _downloadHttpsToTemp(
+        urls: entry.allUrls,
+        tempFile: tempArchive,
+        maxBytes: 512 * 1024 * 1024,
+        role: entry.role,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
+
+      onPhase?.call('Verifying SHA-256 integrity…');
+      final archiveDigest = (await sha256.bind(tempArchive.openRead()).first).toString();
+      if (entry.expectedSha256 != null &&
+          entry.expectedSha256!.toLowerCase() != archiveDigest) {
+        throw StateError(
+          'SHA-256 mismatch for ${entry.name}. Expected ${entry.expectedSha256!.substring(0, 12)}…, got ${archiveDigest.substring(0, 12)}…. Nothing was installed.',
+        );
+      }
+
+      late final List<ModelFileRecord> committed;
+      switch (entry.format) {
+        case ModelPackageFormat.singleFile:
+          committed = await _commitSingleRoleFile(
+            entry: entry,
+            safeName: safeName,
+            tempFile: tempArchive,
+            bytes: received,
+            digest: archiveDigest,
+            roleRoot: roleRoot,
+          );
+          break;
+        case ModelPackageFormat.tarBz2KwsPack:
+          onPhase?.call('Extracting & verifying wake-word pack…');
+          committed = await _withKwsLock(
+            () => _commitKwsArchive(
+              entry: entry,
+              archiveFile: tempArchive,
+              roleRoot: roleRoot,
+            ),
+          );
+          break;
+        case ModelPackageFormat.tarBz2RolePack:
+          onPhase?.call('Extracting & verifying ${entry.role.label.toLowerCase()} pack…');
+          committed = await _commitRoleArchive(
+            entry: entry,
+            archiveFile: tempArchive,
+            roleRoot: roleRoot,
+          );
+          break;
+        case ModelPackageFormat.gguf:
+          throw ArgumentError('Use downloadGgufFromUrl for GGUF models.');
+      }
+
+      try {
+        await RuntimeJournal.instance.record('model_downloaded', {
+          'role': entry.role.name,
+          'id': entry.id,
+          'bytes': received,
+        });
+      } catch (_) {}
+      return committed;
+    } catch (error) {
+      try {
+        await RuntimeJournal.instance.record('model_download_failed', {
+          'role': entry.role.name,
+          'id': entry.id,
+          'errorType': error.runtimeType.toString(),
+        });
+      } catch (_) {}
       rethrow;
     } finally {
-      client.close(force: true);
+      if (await tempArchive.exists()) {
+        try { await tempArchive.delete(); } catch (_) {}
+      }
+    }
+  }
+
+  Future<List<ModelFileRecord>> _commitSingleRoleFile({
+    required ModelCatalogEntry entry,
+    required String safeName,
+    required File tempFile,
+    required int bytes,
+    required String digest,
+    required Directory roleRoot,
+  }) async {
+    if (entry.role == ModelRole.speaker) {
+      // SpeakerModelPack requires EXACTLY one .onnx file and manifest.json in models/speaker/.
+      final stage = Directory(p.join(roleRoot.path, '.speaker_stage_${DateTime.now().microsecondsSinceEpoch}'));
+      final active = Directory(p.join(roleRoot.path, '.speaker_active'));
+      final targetFile = File(p.join(roleRoot.path, safeName));
+      final manifestFile = File(p.join(roleRoot.path, 'manifest.json'));
+      try {
+        await stage.create(recursive: true);
+        final stagedFile = File(p.join(stage.path, safeName));
+        await tempFile.copy(stagedFile.path);
+        final manifest = <String, Object?>{
+          'role': 'speaker',
+          'modelId': entry.id,
+          'status': 'imported_not_runtime_verified',
+          'updatedAt': DateTime.now().toUtc().toIso8601String(),
+          'files': [
+            {
+              'name': safeName,
+              'sha256': digest,
+              'bytes': bytes,
+              'path': safeName,
+            },
+          ],
+          'license': entry.license,
+          'sourceUrl': entry.downloadUrl,
+        };
+        await File(p.join(stage.path, 'manifest.json')).writeAsString(
+          const JsonEncoder.withIndent('  ').convert(manifest),
+          flush: true,
+        );
+        await SpeakerModelPack.inspect(stage);
+
+        // Remove older speaker .onnx files so models/speaker/ remains a valid single-model pack.
+        for (final entity in roleRoot.listSync(followLinks: false)) {
+          if (entity is File) {
+            final leaf = p.basename(entity.path).toLowerCase();
+            if (leaf.endsWith('.onnx') || leaf == 'manifest.json') {
+              await entity.delete();
+            }
+          }
+        }
+        await stagedFile.rename(targetFile.path);
+        await File(p.join(stage.path, 'manifest.json')).rename(manifestFile.path);
+        if (await active.exists()) await active.delete(recursive: true);
+        return [ModelFileRecord(name: safeName, sha256: digest, bytes: bytes, path: targetFile.path)];
+      } finally {
+        if (await stage.exists()) {
+          try { await stage.delete(recursive: true); } catch (_) {}
+        }
+      }
+    }
+
+    final destination = File(p.join(roleRoot.path, safeName));
+    final backup = File('${destination.path}.bak');
+    if (await backup.exists()) await backup.delete();
+    if (await destination.exists()) await destination.rename(backup.path);
+    try {
+      await tempFile.copy(destination.path);
+      if (await backup.exists()) {
+        try { await backup.delete(); } catch (_) {}
+      }
+    } catch (_) {
+      if (!await destination.exists() && await backup.exists()) {
+        await backup.rename(destination.path);
+      }
+      rethrow;
+    }
+    final record = ModelFileRecord(name: safeName, sha256: digest, bytes: bytes, path: destination.path);
+    await _writeManifest(entry.role, [record]);
+    return [record];
+  }
+
+  Future<List<ModelFileRecord>> _commitKwsArchive({
+    required ModelCatalogEntry entry,
+    required File archiveFile,
+    required Directory roleRoot,
+  }) async {
+    final active = await _recoverKwsActiveDirectoryUnlocked(roleRoot);
+    final stage = Directory(p.join(roleRoot.path, '.active_stage_${DateTime.now().microsecondsSinceEpoch}'));
+    final backup = Directory(p.join(roleRoot.path, '.active_previous_${DateTime.now().microsecondsSinceEpoch}'));
+    var movedPrevious = false;
+    var committed = false;
+    try {
+      await stage.create(recursive: true);
+      final extractedRelPaths = await extractTarBz2Safely(
+        archivePath: archiveFile.path,
+        destinationDir: stage.path,
+        allowedLeafNames: entry.extractFileNames,
+        allowedIncludeDirs: const [],
+        flattenToRoot: true,
+        maxExtractedBytes: entry.maxExtractedBytes,
+      );
+      KwsModelPack.validateSelectedFileNames(extractedRelPaths);
+
+      final records = <ModelFileRecord>[];
+      for (final name in extractedRelPaths) {
+        final file = File(p.join(stage.path, name));
+        final stat = await file.stat();
+        final digest = (await sha256.bind(file.openRead()).first).toString();
+        records.add(ModelFileRecord(name: name, sha256: digest, bytes: stat.size, path: name));
+      }
+
+      final manifest = <String, Object?>{
+        'role': 'kws',
+        'modelId': entry.id,
+        'status': 'imported_not_runtime_verified',
+        'updatedAt': DateTime.now().toUtc().toIso8601String(),
+        'files': records.map((r) => r.toJson()).toList(),
+        'license': entry.license,
+        'sourceUrl': entry.downloadUrl,
+      };
+      await File(p.join(stage.path, 'manifest.json')).writeAsString(
+        const JsonEncoder.withIndent('  ').convert(manifest),
+        flush: true,
+      );
+
+      // Verify full Zipformer2 structural integrity + keywords.txt tokens before swap.
+      await KwsModelPack.inspect(stage);
+
+      if (await active.exists()) {
+        await active.rename(backup.path);
+        movedPrevious = true;
+      }
+      try {
+        await stage.rename(active.path);
+        committed = true;
+      } catch (_) {
+        if (movedPrevious && await backup.exists() && !await active.exists()) {
+          await backup.rename(active.path);
+          movedPrevious = false;
+        }
+        rethrow;
+      }
+      if (movedPrevious && await backup.exists()) {
+        try { await backup.delete(recursive: true); } catch (_) {}
+      }
+      return records
+          .map((r) => ModelFileRecord(
+                name: r.name,
+                sha256: r.sha256,
+                bytes: r.bytes,
+                path: p.join(active.path, r.name),
+              ))
+          .toList(growable: false);
+    } catch (_) {
+      if (!committed && await stage.exists()) {
+        try { await stage.delete(recursive: true); } catch (_) {}
+      }
+      if (!committed && movedPrevious && await backup.exists() && !await active.exists()) {
+        try { await backup.rename(active.path); } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  Future<List<ModelFileRecord>> _commitRoleArchive({
+    required ModelCatalogEntry entry,
+    required File archiveFile,
+    required Directory roleRoot,
+  }) async {
+    final targetDir = Directory(p.join(roleRoot.path, entry.id));
+    final stage = Directory(p.join(roleRoot.path, '.stage_${entry.id}_${DateTime.now().microsecondsSinceEpoch}'));
+    final backup = Directory(p.join(roleRoot.path, '.prev_${entry.id}_${DateTime.now().microsecondsSinceEpoch}'));
+    var movedPrevious = false;
+    var committed = false;
+    try {
+      await stage.create(recursive: true);
+      final extractedRelPaths = await extractTarBz2Safely(
+        archivePath: archiveFile.path,
+        destinationDir: stage.path,
+        allowedLeafNames: entry.extractFileNames,
+        allowedIncludeDirs: entry.extractIncludeDirs,
+        flattenToRoot: false,
+        maxExtractedBytes: entry.maxExtractedBytes,
+      );
+      if (extractedRelPaths.isEmpty) {
+        throw FormatException('Archive for ${entry.name} yielded no expected model files.');
+      }
+
+      final records = <ModelFileRecord>[];
+      for (final rel in extractedRelPaths) {
+        final file = File(p.join(stage.path, rel));
+        final stat = await file.stat();
+        final digest = (await sha256.bind(file.openRead()).first).toString();
+        records.add(ModelFileRecord(name: rel, sha256: digest, bytes: stat.size, path: rel));
+      }
+
+      final manifest = <String, Object?>{
+        'role': entry.role.name,
+        'modelId': entry.id,
+        'status': 'downloaded_awaiting_runtime',
+        'updatedAt': DateTime.now().toUtc().toIso8601String(),
+        'files': records.map((r) => r.toJson()).toList(),
+        'license': entry.license,
+        'sourceUrl': entry.downloadUrl,
+      };
+      await File(p.join(stage.path, 'manifest.json')).writeAsString(
+        const JsonEncoder.withIndent('  ').convert(manifest),
+        flush: true,
+      );
+
+      if (await targetDir.exists()) {
+        await targetDir.rename(backup.path);
+        movedPrevious = true;
+      }
+      try {
+        await stage.rename(targetDir.path);
+        committed = true;
+      } catch (_) {
+        if (movedPrevious && await backup.exists() && !await targetDir.exists()) {
+          await backup.rename(targetDir.path);
+          movedPrevious = false;
+        }
+        rethrow;
+      }
+      if (movedPrevious && await backup.exists()) {
+        try { await backup.delete(recursive: true); } catch (_) {}
+      }
+      return records
+          .map((r) => ModelFileRecord(
+                name: r.name,
+                sha256: r.sha256,
+                bytes: r.bytes,
+                path: p.join(targetDir.path, r.name),
+              ))
+          .toList(growable: false);
+    } catch (_) {
+      if (!committed && await stage.exists()) {
+        try { await stage.delete(recursive: true); } catch (_) {}
+      }
+      if (!committed && movedPrevious && await backup.exists() && !await targetDir.exists()) {
+        try { await backup.rename(targetDir.path); } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  /// Checks which catalog entries are already installed locally across all roles.
+  Future<Set<String>> listInstalledCatalogIds() async {
+    final installed = <String>{};
+    // LLM files
+    final llmDir = await _roleDirectory(ModelRole.llm);
+    final llmNames = llmDir
+        .listSync(followLinks: false)
+        .whereType<File>()
+        .map((f) => p.basename(f.path).toLowerCase())
+        .toSet();
+    for (final llm in kRecommendedGgufModels) {
+      if (llmNames.contains(llm.fileName.toLowerCase())) {
+        installed.add(llm.id);
+      }
+    }
+
+    // KWS active pack
+    final kwsRoot = await _roleRootDirectory(ModelRole.kws);
+    final kwsManifest = File(p.join(kwsRoot.path, 'active', 'manifest.json'));
+    if (await kwsManifest.exists()) {
+      try {
+        final decoded = jsonDecode(await kwsManifest.readAsString());
+        if (decoded is Map && decoded['modelId'] is String) {
+          installed.add(decoded['modelId'] as String);
+        } else {
+          // Legacy imported KWS pack without modelId — still recognize active pack.
+          installed.add('__kws_active_custom__');
+        }
+      } catch (_) {}
+    }
+
+    // Single-file & pack roles
+    for (final entry in kRecommendedRoleModels) {
+      if (entry.role == ModelRole.kws) continue;
+      final root = await _roleRootDirectory(entry.role);
+      if (entry.format == ModelPackageFormat.singleFile) {
+        if (await File(p.join(root.path, entry.fileName)).exists()) {
+          installed.add(entry.id);
+        }
+      } else if (entry.format == ModelPackageFormat.tarBz2RolePack) {
+        if (await File(p.join(root.path, entry.id, 'manifest.json')).exists()) {
+          installed.add(entry.id);
+        }
+      }
+    }
+    return installed;
+  }
+
+  /// Deletes a downloaded GGUF file and updates the LLM manifest.
+  Future<void> deleteGgufFile(String fileName) async {
+    final safeName = safeModelFileName(fileName);
+    final dir = await _roleDirectory(ModelRole.llm);
+    final file = File(p.join(dir.path, safeName));
+    if (await file.exists()) await file.delete();
+    await _removeFromManifest(ModelRole.llm, safeName);
+  }
+
+  /// Deletes a downloaded catalog entry for non-LLM roles.
+  Future<void> deleteRoleEntry(ModelCatalogEntry entry) async {
+    final root = await _roleRootDirectory(entry.role);
+    if (entry.role == ModelRole.kws) {
+      await _withKwsLock(() async {
+        final active = Directory(p.join(root.path, 'active'));
+        if (await active.exists()) await active.delete(recursive: true);
+        await active.create(recursive: true);
+      });
+      return;
+    }
+    if (entry.format == ModelPackageFormat.singleFile) {
+      final safeName = safeModelFileName(entry.fileName);
+      final file = File(p.join(root.path, safeName));
+      if (await file.exists()) await file.delete();
+      await _removeFromManifest(entry.role, safeName);
+      return;
+    }
+    final packDir = Directory(p.join(root.path, entry.id));
+    if (await packDir.exists()) await packDir.delete(recursive: true);
+  }
+
+  Future<void> _removeFromManifest(ModelRole role, String fileName) async {
+    final directory = await _roleDirectory(role);
+    final manifestFile = File(p.join(directory.path, 'manifest.json'));
+    if (!await manifestFile.exists()) return;
+    try {
+      final decoded = jsonDecode(await manifestFile.readAsString()) as Map<String, dynamic>;
+      final remaining = (decoded['files'] as List? ?? const [])
+          .whereType<Map>()
+          .where((item) => item['name'] != fileName)
+          .toList();
+      final updated = <String, Object?>{
+        ...decoded,
+        'updatedAt': DateTime.now().toUtc().toIso8601String(),
+        'files': remaining,
+      };
+      final temp = File('${manifestFile.path}.tmp');
+      await temp.writeAsString(const JsonEncoder.withIndent('  ').convert(updated), flush: true);
+      await temp.rename(manifestFile.path);
+    } catch (_) {}
+  }
+
+  /// Streams an HTTPS URL (with verified HTTPS fallback mirrors) to [tempFile].
+  Future<int> _downloadHttpsToTemp({
+    required List<String> urls,
+    required File tempFile,
+    required int maxBytes,
+    required ModelRole role,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    Object? lastError;
+    for (var i = 0; i < urls.length; i++) {
+      if (isCancelled?.call() == true) {
+        throw StateError('Download cancelled by user.');
+      }
+      if (await tempFile.exists()) await tempFile.delete();
+      final uri = Uri.parse(urls[i].trim());
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 30)
+        ..idleTimeout = const Duration(seconds: 30);
+      try {
+        var currentUri = uri;
+        HttpClientResponse? response;
+        for (var hop = 0; hop <= 6; hop++) {
+          final request = await client.getUrl(currentUri);
+          request.followRedirects = false;
+          request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+          request.headers.set(HttpHeaders.userAgentHeader, 'NORYX-Mobile/0.1');
+          final res = await request.close();
+          if (res.isRedirect && res.headers.value(HttpHeaders.locationHeader) != null) {
+            await res.drain<void>();
+            if (hop == 6) {
+              throw const HttpException('Too many HTTPS redirects during model download.');
+            }
+            final loc = res.headers.value(HttpHeaders.locationHeader)!;
+            final nextUri = currentUri.resolve(loc);
+            if (nextUri.scheme != 'https' || nextUri.host.isEmpty) {
+              throw HttpException('Refused insecure redirect to ${nextUri.scheme}://', uri: nextUri);
+            }
+            currentUri = nextUri;
+            continue;
+          }
+          response = res;
+          break;
+        }
+        if (response == null) {
+          throw HttpException('Download returned no HTTP response.', uri: currentUri);
+        }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw HttpException('Download failed with HTTP ${response.statusCode}.', uri: currentUri);
+        }
+        final contentType = response.headers.contentType?.mimeType.toLowerCase() ?? '';
+        if (contentType == 'text/html') {
+          throw const FormatException('Download URL returned an HTML webpage instead of a model file.');
+        }
+        final contentLength = response.contentLength;
+        if (contentLength > maxBytes) {
+          throw StateError('Remote file exceeds the ${(maxBytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GiB safety limit.');
+        }
+
+        final sink = tempFile.openWrite();
+        var received = 0;
+        var lastReported = 0;
+        try {
+          await for (final chunk in response) {
+            if (isCancelled?.call() == true) {
+              throw StateError('Download cancelled by user.');
+            }
+            received += chunk.length;
+            if (received > maxBytes) {
+              throw StateError('Downloaded file exceeded the safety size limit.');
+            }
+            sink.add(chunk);
+            if (received - lastReported >= 256 * 1024 || received == contentLength) {
+              lastReported = received;
+              onProgress?.call(received, contentLength);
+            }
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+        if (received <= 0) {
+          throw const FormatException('Remote server returned an empty file.');
+        }
+        if (contentLength > 0 && received != contentLength) {
+          throw HttpException('Download ended early ($received of $contentLength bytes).');
+        }
+        return received;
+      } catch (error) {
+        if (await tempFile.exists()) {
+          try { await tempFile.delete(); } catch (_) {}
+        }
+        lastError = error;
+        if (isCancelled?.call() == true) rethrow;
+        // Only fall through to next verified HTTPS mirror on transient/host errors.
+        final hasNext = i + 1 < urls.length;
+        if (!hasNext) rethrow;
+      } finally {
+        client.close(force: true);
+      }
+    }
+    throw lastError ?? StateError('All verified download mirrors failed.');
+  }
+
+  /// Safely decompresses & extracts a `.tar.bz2` archive inside a worker isolate.
+  /// Rejects symlinks, hardlinks, path traversal, oversized files, and tar bombs.
+  static Future<List<String>> extractTarBz2Safely({
+    required String archivePath,
+    required String destinationDir,
+    List<String> allowedLeafNames = const [],
+    List<String> allowedIncludeDirs = const [],
+    bool flattenToRoot = false,
+    int maxExtractedBytes = 384 * 1024 * 1024,
+    int maxTarBytes = 900 * 1024 * 1024,
+    int maxFileCount = 1024,
+  }) =>
+      Isolate.run(
+        () => _extractTarBz2Sync(
+          archivePath: archivePath,
+          destinationDir: destinationDir,
+          allowedLeafNames: allowedLeafNames,
+          allowedIncludeDirs: allowedIncludeDirs,
+          flattenToRoot: flattenToRoot,
+          maxExtractedBytes: maxExtractedBytes,
+          maxTarBytes: maxTarBytes,
+          maxFileCount: maxFileCount,
+        ),
+      );
+
+  static List<String> _extractTarBz2Sync({
+    required String archivePath,
+    required String destinationDir,
+    required List<String> allowedLeafNames,
+    required List<String> allowedIncludeDirs,
+    required bool flattenToRoot,
+    required int maxExtractedBytes,
+    required int maxTarBytes,
+    required int maxFileCount,
+  }) {
+    final tarFile = File('$archivePath.tar');
+    final destRoot = p.normalize(p.absolute(destinationDir));
+    final allowedLeaves = allowedLeafNames.map((n) => n.toLowerCase()).toSet();
+    final allowedDirs = allowedIncludeDirs.map((d) => d.toLowerCase()).toSet();
+    final extracted = <String>[];
+    var totalExtracted = 0;
+
+    try {
+      final bzInput = InputFileStream(archivePath);
+      final tarOutput = OutputFileStream(tarFile.path);
+      try {
+        BZip2Decoder().decodeStream(
+          bzInput,
+          tarOutput,
+          verify: true,
+          maxOutputSize: maxTarBytes,
+        );
+      } finally {
+        tarOutput.closeSync();
+        bzInput.closeSync();
+      }
+
+      final tarInput = InputFileStream(tarFile.path);
+      try {
+        TarDecoder().decodeStream(
+          tarInput,
+          verify: true,
+          keepEntries: false,
+          storeData: true,
+          callback: (entry) {
+            if (entry.isSymbolicLink || entry.isHardLink) {
+              throw const FormatException('Archive contains a disallowed symbolic or hard link.');
+            }
+            if (!entry.isFile) {
+              entry.clear();
+              return;
+            }
+            final normalizedRaw = entry.name.replaceAll('\\', '/');
+            if (normalizedRaw.startsWith('/') ||
+                normalizedRaw.contains('\u0000') ||
+                normalizedRaw.contains(':')) {
+              throw const FormatException('Archive contains an unsafe absolute path.');
+            }
+            final segments = normalizedRaw.split('/').where((s) => s.isNotEmpty).toList();
+            if (segments.isEmpty || segments.any((s) => s == '.' || s == '..')) {
+              throw const FormatException('Archive contains an unsafe path traversal segment.');
+            }
+            // Strip the single top-level archive folder (standard k2-fsa layout).
+            final relSegments = segments.length > 1 ? segments.sublist(1) : segments;
+            final relPath = relSegments.join('/');
+            final leaf = relSegments.last;
+            final leafLower = leaf.toLowerCase();
+            final topDirLower = relSegments.length > 1 ? relSegments.first.toLowerCase() : '';
+
+            final filterActive = allowedLeaves.isNotEmpty || allowedDirs.isNotEmpty;
+            if (filterActive) {
+              final leafOk = relSegments.length == 1 && allowedLeaves.contains(leafLower);
+              final dirOk = topDirLower.isNotEmpty && allowedDirs.contains(topDirLower);
+              if (!leafOk && !dirOk) {
+                entry.clear();
+                return;
+              }
+            } else {
+              // Skip test wavs/docs unless explicitly requested.
+              if (topDirLower == 'test_wavs') {
+                entry.clear();
+                return;
+              }
+            }
+
+            if (extracted.length >= maxFileCount) {
+              throw const FormatException('Archive exceeds maximum extracted file count.');
+            }
+            final outRel = flattenToRoot ? leaf : relPath;
+            final outPath = p.normalize(p.join(destRoot, outRel));
+            if (!p.isWithin(destRoot, outPath)) {
+              throw const FormatException('Archive entry escaped the destination directory.');
+            }
+
+            final size = entry.size;
+            if (size < 0 || totalExtracted + size > maxExtractedBytes) {
+              throw const FormatException('Archive exceeds maximum extracted size safety limit.');
+            }
+            final outFile = File(outPath);
+            outFile.parent.createSync(recursive: true);
+            final outStream = OutputFileStream(outFile.path);
+            try {
+              entry.writeContent(outStream);
+            } finally {
+              outStream.closeSync();
+              entry.clear();
+            }
+            totalExtracted += outFile.lengthSync();
+            if (totalExtracted > maxExtractedBytes) {
+              throw const FormatException('Extracted file size exceeded the safety limit.');
+            }
+            extracted.add(outRel.replaceAll('\\', '/'));
+          },
+        );
+      } finally {
+        tarInput.closeSync();
+      }
+      return extracted;
+    } finally {
+      if (tarFile.existsSync()) {
+        try { tarFile.deleteSync(); } catch (_) {}
+      }
     }
   }
 }
