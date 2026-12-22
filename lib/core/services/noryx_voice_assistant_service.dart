@@ -17,9 +17,22 @@ import 'android_bridge.dart';
 import 'local_llm_service.dart';
 import 'local_runtime_preferences.dart';
 import 'model_store.dart';
+import 'noryx_tts_service.dart';
 import 'owner_voice_service.dart';
 import 'pcm16_decoder.dart';
 import 'sherpa_kws_worker.dart';
+
+class PendingVoiceCall {
+  const PendingVoiceCall({
+    required this.request,
+    required this.selected,
+    required this.directCallEligible,
+  });
+
+  final PendingCallConfirmation request;
+  final ContactMatch selected;
+  final bool directCallEligible;
+}
 
 /// End-to-end user-armed local voice assistant loop:
 ///   STOPPED -> ARMED (tiny KWS only, Hey NORYX) ->
@@ -27,15 +40,17 @@ import 'sherpa_kws_worker.dart';
 ///   CAPTURING_COMMAND (up to 6s, auto-stops on silence) ->
 ///   VERIFYING_OWNER (real WeSpeaker/3D-Speaker ONNX cosine match if enrolled) ->
 ///   RECOGNISING_SPEECH (real Whisper Tiny/Base int8 offline ASR) ->
-///   EXECUTING (safe deterministic actions or local Qwen2.5 LLM; calls stay confirmed!) ->
-///   SPEAKING (real Piper/Kokoro offline TTS via Android AudioTrack) ->
-///   ARMED (releases ASR/TTS/LLM immediately!).
+///   EXECUTING (smart normalized ActionRouter, Quick Contacts FIRST, or local Qwen2.5 LLM) ->
+///   [IF CALL: verbal "Yes / No" confirmation -> direct ACTION_CALL when permitted!] ->
+///   SPEAKING (Kokoro/Piper + bundled lexicon-en-us.txt, or strictly-offline Android TTS fallback) ->
+///   ARMED (with echo suppression cooldown so NORYX never wakes on its own voice!).
 class NoryxVoiceAssistantService {
   NoryxVoiceAssistantService._();
   static final instance = NoryxVoiceAssistantService._();
 
   final AndroidBridge _bridge = AndroidBridge();
   final OwnerVoiceService _ownerVoice = OwnerVoiceService.instance;
+  final NoryxTtsService _tts = NoryxTtsService.instance;
   final ActionRouter _router = ActionRouter();
 
   final ValueNotifier<AssistantHoloState> holoState =
@@ -47,6 +62,7 @@ class NoryxVoiceAssistantService {
       ValueNotifier<String>('Stopped · microphone off');
   final ValueNotifier<String> lastTranscript = ValueNotifier<String>('');
   final ValueNotifier<String> lastReply = ValueNotifier<String>('');
+  final ValueNotifier<PendingVoiceCall?> pendingCall = ValueNotifier<PendingVoiceCall?>(null);
 
   /// When true, unverified speakers are rejected whenever an owner profile is enrolled.
   bool requireOwnerVoice = true;
@@ -59,6 +75,8 @@ class NoryxVoiceAssistantService {
 
   bool _capturingCommand = false;
   bool _capturingEnrollmentSample = false;
+  bool _awaitingCallReply = false;
+  DateTime? _suppressKwsUntil;
   final List<double> _cmdBuffer = [];
   DateTime? _cmdStartedAt;
   DateTime? _lastSpeechAt;
@@ -67,10 +85,9 @@ class NoryxVoiceAssistantService {
 
   static const int _sampleRate = 16000;
   static const int _maxCmdSamples = _sampleRate * 6;
-  static const double _speechRmsThreshold = 0.015;
+  static const double _speechRmsThreshold = 0.012;
 
   /// Arms continuous user-visible foreground listening for "Hey NORYX".
-  /// Requires Microphone + Notification permissions to already be granted.
   Future<void> armWakeAssistant() async {
     if (isArmed.value) return;
     final lease = await ModelStore().acquireKwsPackLease();
@@ -112,32 +129,56 @@ class NoryxVoiceAssistantService {
     statusText.value = 'Armed · say "Hey NORYX" (runs even when locked)';
   }
 
-  /// Records a single ~3.5s voice sample in-memory for owner enrollment or testing.
-  Future<Float32List> captureSingleUtterance({Duration duration = const Duration(seconds: 4)}) async {
+  /// Records a single voice sample in-memory (works even when KWS is NOT downloaded!).
+  Future<Float32List> captureSingleUtterance({
+    Duration duration = const Duration(seconds: 4),
+    bool stopOnSilence = false,
+  }) async {
     final alreadyArmed = isArmed.value;
     StreamSubscription<Object?>? tempSub;
     String? tempCaptureId;
     final completer = Completer<Float32List>();
     _cmdBuffer.clear();
     _capturingEnrollmentSample = true;
+    final startedAt = DateTime.now();
+    var heardSpeech = false;
+    var lastSpeech = startedAt;
 
-    final timer = Timer(duration, () {
+    void finish() {
       if (!completer.isCompleted) {
         _capturingEnrollmentSample = false;
         completer.complete(Float32List.fromList(_cmdBuffer));
         _cmdBuffer.clear();
       }
-    });
+    }
+
+    final timer = Timer(duration, finish);
+
+    void consumeSamples(Float32List samples) {
+      final rms = _updateAudioEnergy(samples);
+      if (!_capturingEnrollmentSample) return;
+      _cmdBuffer.addAll(samples);
+      if (stopOnSilence) {
+        final now = DateTime.now();
+        if (rms >= _speechRmsThreshold) {
+          heardSpeech = true;
+          lastSpeech = now;
+        }
+        if (heardSpeech &&
+            now.difference(startedAt).inMilliseconds >= 1100 &&
+            now.difference(lastSpeech).inMilliseconds >= 950) {
+          finish();
+        }
+      }
+    }
 
     try {
       if (!alreadyArmed) {
-        tempCaptureId = 'enroll-${DateTime.now().microsecondsSinceEpoch}';
+        tempCaptureId = 'ptt-${DateTime.now().microsecondsSinceEpoch}';
         tempSub = _bridge.voiceCaptureEvents.listen((event) {
           if (event is! Map || event['type'] != 'audio') return;
           final frame = VoiceAudioFrame.fromEvent(event);
-          final samples = decodePcm16Le(frame.pcm16);
-          _updateAudioEnergy(samples);
-          if (_capturingEnrollmentSample) _cmdBuffer.addAll(samples);
+          consumeSamples(decodePcm16Le(frame.pcm16));
         });
         await _bridge.startVoiceCapture(captureId: tempCaptureId);
       }
@@ -153,12 +194,90 @@ class NoryxVoiceAssistantService {
     }
   }
 
-  /// Manually opens the golden particle entity & starts one voice command turn (push-to-talk).
+  /// Manually opens the golden particle entity & runs ONE voice turn
+  /// (works both when armed AND without requiring the KWS model pack!).
   Future<void> triggerManualWakeTurn() async {
-    if (!isArmed.value) {
-      await armWakeAssistant();
+    if (_processingTurn || _capturingCommand) return;
+    if (isArmed.value) {
+      await _onWakeDetected('PUSH_TO_TALK');
+      return;
     }
-    await _onWakeDetected('PUSH_TO_TALK');
+    _processingTurn = true;
+    lastTranscript.value = '';
+    lastReply.value = '';
+    overlayOpen.value = true;
+    holoState.value = AssistantHoloState.capturingCommand;
+    statusText.value = 'Listening… speak your command';
+    try {
+      final audio = await captureSingleUtterance(
+        duration: const Duration(seconds: 6),
+        stopOnSilence: true,
+      );
+      await _processCommandAudio(audio);
+    } catch (e) {
+      holoState.value = AssistantHoloState.error;
+      statusText.value = 'Microphone error: $e';
+      lastReply.value = '$e';
+      _processingTurn = false;
+    }
+  }
+
+  /// Captures one spoken command directly from the Assistant tab and returns
+  /// the transcript + reply so ChatScreen can render it inline and speak it.
+  Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
+      captureAndRunChatVoiceTurn() async {
+    if (_processingTurn || _capturingCommand) {
+      return (transcript: '', reply: 'Already processing a voice turn.', callPrompt: null);
+    }
+    _processingTurn = true;
+    holoState.value = AssistantHoloState.capturingCommand;
+    statusText.value = 'Listening… speak now';
+    try {
+      final audio = await captureSingleUtterance(
+        duration: const Duration(seconds: 6),
+        stopOnSilence: true,
+      );
+      final outcome = await _evaluateCommandAudio(audio, speakReply: true);
+      return outcome;
+    } finally {
+      _processingTurn = false;
+      audioEnergy.value = 0.0;
+      if (isArmed.value) {
+        holoState.value = AssistantHoloState.listening;
+        statusText.value = 'Armed · say "Hey NORYX"';
+      } else {
+        holoState.value = AssistantHoloState.idle;
+        statusText.value = 'Stopped · microphone off';
+      }
+    }
+  }
+
+  /// Confirms or cancels a pending voice call from either tap UI or verbal "yes"/"no".
+  Future<String> resolvePendingCall({required bool confirmed}) async {
+    final pending = pendingCall.value;
+    pendingCall.value = null;
+    _awaitingCallReply = false;
+    if (pending == null) return 'No pending call.';
+    try {
+      final res = await _router.confirmCall(
+        request: pending.request,
+        selected: pending.selected,
+        principal: ActionPrincipal.interactiveUi,
+        userConfirmed: confirmed,
+        preferDirectCall: pending.directCallEligible,
+      );
+      lastReply.value = res.message;
+      statusText.value = res.message;
+      holoState.value = confirmed ? AssistantHoloState.speaking : AssistantHoloState.idle;
+      await _speakGuarded(res.message);
+      return res.message;
+    } catch (e) {
+      final msg = 'Call failed: $e';
+      lastReply.value = msg;
+      statusText.value = msg;
+      await _speakGuarded(msg);
+      return msg;
+    }
   }
 
   void _onAudioEvent(Object? event, SherpaKwsWorker worker, String captureId) {
@@ -166,7 +285,6 @@ class NoryxVoiceAssistantService {
     if (event['captureId'] != null && event['captureId'] != captureId) return;
     final type = event['type'];
     if (type == 'status' && event['status'] == 'stopped' && isArmed.value) {
-      // User tapped Stop on notification or system killed recorder.
       unawaited(stop());
       return;
     }
@@ -180,6 +298,11 @@ class NoryxVoiceAssistantService {
       return;
     }
 
+    if (_tts.isSpeaking.value) {
+      // Echo suppression: never feed our own TTS voice into KWS or command buffer.
+      return;
+    }
+
     if (_capturingCommand) {
       _cmdBuffer.addAll(samples);
       final now = DateTime.now();
@@ -189,16 +312,24 @@ class NoryxVoiceAssistantService {
       }
       final elapsed = _cmdStartedAt == null ? Duration.zero : now.difference(_cmdStartedAt!);
       final silenceFor = _lastSpeechAt == null ? Duration.zero : now.difference(_lastSpeechAt!);
+      final maxMs = _awaitingCallReply ? 4500 : 6000;
       if (_cmdBuffer.length >= _maxCmdSamples ||
-          elapsed.inMilliseconds >= 6000 ||
-          (_heardSpeechInCmd && elapsed.inMilliseconds >= 1200 && silenceFor.inMilliseconds >= 1100)) {
+          elapsed.inMilliseconds >= maxMs ||
+          (_heardSpeechInCmd && elapsed.inMilliseconds >= 950 && silenceFor.inMilliseconds >= 950)) {
         _capturingCommand = false;
         final audio = Float32List.fromList(_cmdBuffer);
         _cmdBuffer.clear();
-        unawaited(_processCommandAudio(audio));
+        if (_awaitingCallReply) {
+          unawaited(_processCallConfirmationAudio(audio));
+        } else {
+          unawaited(_processCommandAudio(audio));
+        }
       }
       return;
     }
+
+    final suppress = _suppressKwsUntil;
+    if (suppress != null && DateTime.now().isBefore(suppress)) return;
 
     if (!_processingTurn && worker.isRunning && worker.pendingFrames < 4) {
       try {
@@ -219,12 +350,14 @@ class NoryxVoiceAssistantService {
   }
 
   Future<void> _onWakeDetected(String keyword) async {
-    if (_processingTurn || _capturingCommand) return;
+    if (_processingTurn || _capturingCommand || _tts.isSpeaking.value) return;
     _processingTurn = true;
     lastTranscript.value = '';
     lastReply.value = '';
+    pendingCall.value = null;
+    _awaitingCallReply = false;
     holoState.value = AssistantHoloState.wakeDetected;
-    statusText.value = 'Detected ($keyword) — listening for command…';
+    statusText.value = 'Listening… say your command';
     overlayOpen.value = true;
     try {
       await _bridge.triggerWakeOverlay(label: 'Listening… say your command');
@@ -238,97 +371,217 @@ class NoryxVoiceAssistantService {
     holoState.value = AssistantHoloState.capturingCommand;
   }
 
+  Future<void> _speakGuarded(String text) async {
+    if (!_tts.voiceRepliesEnabled.value) return;
+    final res = await _tts.speak(text);
+    _suppressKwsUntil = DateTime.now().add(const Duration(milliseconds: 700));
+    if (!res.spoken && res.error != null) {
+      statusText.value = '${statusText.value}\n(${res.error})';
+    }
+  }
+
   Future<void> _processCommandAudio(Float32List audio16k) async {
     try {
-      // 1. Owner voice check (personalization / low-trust gate when enrolled)
+      final outcome = await _evaluateCommandAudio(audio16k, speakReply: true);
+      if (outcome.callPrompt != null && isArmed.value) {
+        // Automatically listen for verbal "Yes" / "No" confirmation!
+        _awaitingCallReply = true;
+        _cmdBuffer.clear();
+        _heardSpeechInCmd = false;
+        _cmdStartedAt = DateTime.now();
+        _lastSpeechAt = DateTime.now();
+        _capturingCommand = true;
+        holoState.value = AssistantHoloState.capturingCommand;
+        statusText.value = 'Say "Yes" to call ${outcome.callPrompt!.selected.name}, or "No" to cancel.';
+        return; // keep _processingTurn = true during confirmation window
+      }
+    } finally {
+      audio16k.fillRange(0, audio16k.length, 0);
+      if (!_awaitingCallReply) {
+        _processingTurn = false;
+        audioEnergy.value = 0.0;
+        if (isArmed.value) {
+          await Future<void>.delayed(const Duration(milliseconds: 1200));
+          if (isArmed.value && !_processingTurn) {
+            holoState.value = AssistantHoloState.listening;
+            statusText.value = 'Armed · say "Hey NORYX"';
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> _processCallConfirmationAudio(Float32List audio16k) async {
+    try {
+      final pending = pendingCall.value;
+      if (pending == null) return;
       final enrolled = await _ownerVoice.hasEnrolledProfile();
       if (requireOwnerVoice && enrolled) {
-        holoState.value = AssistantHoloState.verifyingOwner;
-        statusText.value = 'Verifying owner voice…';
         final check = await _ownerVoice.verifyAudio(audio16k);
         if (!check.accepted) {
-          holoState.value = AssistantHoloState.error;
-          final msg = 'Owner voice not recognized (${check.score.toStringAsFixed(2)}).';
+          pendingCall.value = null;
+          await _router.cancelCall(pending.request, principal: ActionPrincipal.interactiveUi);
+          final msg = 'Owner voice not recognized. Call cancelled.';
           statusText.value = msg;
           lastReply.value = msg;
-          await _speakIfTtsInstalled('Owner voice not recognized.');
+          holoState.value = AssistantHoloState.error;
+          await _speakGuarded(msg);
           return;
         }
       }
-
-      // 2. Offline Whisper ASR (English / Hindi / Marathi / Hinglish)
-      holoState.value = AssistantHoloState.recognisingSpeech;
-      statusText.value = 'Transcribing offline…';
       final asrFiles = await _findAsrModel();
       if (asrFiles == null) {
-        holoState.value = AssistantHoloState.error;
-        final msg = 'Download Whisper Tiny (ASR) in Model Manager to understand voice commands.';
-        statusText.value = msg;
-        lastReply.value = msg;
+        await resolvePendingCall(confirmed: false);
         return;
       }
-
-      final transcript = await _transcribeWhisper(
+      final trimmed = _trimCommandAudio(audio16k);
+      final answer = await _transcribeWhisper(
         encoder: asrFiles.encoder,
         decoder: asrFiles.decoder,
         tokens: asrFiles.tokens,
-        samples: audio16k,
+        samples: trimmed,
       );
-      lastTranscript.value = transcript;
-      if (transcript.trim().isEmpty) {
-        holoState.value = AssistantHoloState.error;
-        statusText.value = 'No speech detected.';
-        lastReply.value = 'I did not catch that.';
-        return;
-      }
-
-      // 3. Execute safe deterministic local action or local Qwen2.5 LLM
-      holoState.value = AssistantHoloState.executing;
-      statusText.value = 'Processing: "$transcript"';
-      final routed = await _router.execute(
-        transcript,
-        principal: ActionPrincipal.interactiveUi,
-      );
-
-      String reply;
-      if (routed.requiresCallConfirmation) {
-        reply = 'Please unlock and confirm the call manually in NORYX. Automatic calling is blocked for your safety.';
-      } else if (routed.handled) {
-        reply = routed.message;
+      final norm = ActionRouter.normalizeSpokenCommand(answer).toLowerCase();
+      lastTranscript.value = answer;
+      final isYes = RegExp(r'\b(?:yes|yeah|yep|yup|confirm|call|sure|ok|okay|haan|ha|karo|go ahead)\b').hasMatch(norm);
+      final isNo = RegExp(r'\b(?:no|nope|cancel|stop|dont|don\x27t|nahi|mat|abort)\b').hasMatch(norm);
+      if (isYes && !isNo) {
+        await resolvePendingCall(confirmed: true);
       } else {
-        final selectedLlm = await LocalRuntimePreferences.instance.readSelectedModelPath();
-        if (selectedLlm == null) {
-          reply = 'No local LLM connected. Open Model Manager to download Qwen2.5 0.5B.';
-        } else {
-          holoState.value = AssistantHoloState.interpretingCommand;
-          statusText.value = 'Thinking locally (no cloud)…';
-          if (LocalLlmService.instance.activePath != selectedLlm) {
-            await LocalLlmService.instance.load(selectedLlm);
-          }
-          reply = await LocalLlmService.instance.generate(transcript);
-        }
+        await resolvePendingCall(confirmed: false);
       }
-
-      lastReply.value = reply;
-      holoState.value = AssistantHoloState.speaking;
-      statusText.value = reply;
-      await _speakIfTtsInstalled(reply);
-    } catch (error) {
-      holoState.value = AssistantHoloState.error;
-      statusText.value = 'Voice turn error: $error';
-      lastReply.value = 'Error: $error';
+    } catch (e) {
+      await resolvePendingCall(confirmed: false);
+      statusText.value = 'Call confirmation cancelled: $e';
     } finally {
       audio16k.fillRange(0, audio16k.length, 0);
+      _awaitingCallReply = false;
       _processingTurn = false;
       audioEnergy.value = 0.0;
       if (isArmed.value) {
-        await Future<void>.delayed(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
         if (isArmed.value && !_processingTurn) {
           holoState.value = AssistantHoloState.listening;
           statusText.value = 'Armed · say "Hey NORYX"';
         }
       }
     }
+  }
+
+  Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
+      _evaluateCommandAudio(Float32List audio16k, {required bool speakReply}) async {
+    // 1. Owner voice check (personalization / low-trust gate when enrolled)
+    final enrolled = await _ownerVoice.hasEnrolledProfile();
+    if (requireOwnerVoice && enrolled) {
+      holoState.value = AssistantHoloState.verifyingOwner;
+      statusText.value = 'Verifying owner voice…';
+      final check = await _ownerVoice.verifyAudio(audio16k);
+      if (!check.accepted) {
+        holoState.value = AssistantHoloState.error;
+        final msg = 'Owner voice not recognized (${check.score.toStringAsFixed(2)}).';
+        statusText.value = msg;
+        lastReply.value = msg;
+        if (speakReply) await _speakGuarded('Owner voice not recognized.');
+        return (transcript: '', reply: msg, callPrompt: null);
+      }
+    }
+
+    // 2. Offline Whisper ASR (English / Hindi / Marathi / Hinglish)
+    holoState.value = AssistantHoloState.recognisingSpeech;
+    statusText.value = 'Transcribing offline…';
+    final asrFiles = await _findAsrModel();
+    if (asrFiles == null) {
+      holoState.value = AssistantHoloState.error;
+      const msg = 'Download Whisper Tiny (ASR) in Model Manager to understand voice commands.';
+      statusText.value = msg;
+      lastReply.value = msg;
+      if (speakReply) await _speakGuarded(msg);
+      return (transcript: '', reply: msg, callPrompt: null);
+    }
+
+    final trimmed = _trimCommandAudio(audio16k);
+    if (trimmed.length < _sampleRate ~/ 4) {
+      holoState.value = AssistantHoloState.error;
+      const msg = 'I did not hear any speech. Try speaking a bit louder.';
+      statusText.value = msg;
+      lastReply.value = msg;
+      if (speakReply) await _speakGuarded(msg);
+      return (transcript: '', reply: msg, callPrompt: null);
+    }
+
+    final rawTranscript = await _transcribeWhisper(
+      encoder: asrFiles.encoder,
+      decoder: asrFiles.decoder,
+      tokens: asrFiles.tokens,
+      samples: trimmed,
+    );
+    final transcript = ActionRouter.normalizeSpokenCommand(rawTranscript);
+    lastTranscript.value = rawTranscript.trim();
+    if (transcript.isEmpty) {
+      holoState.value = AssistantHoloState.error;
+      const msg = 'I did not catch that.';
+      statusText.value = msg;
+      lastReply.value = msg;
+      if (speakReply) await _speakGuarded(msg);
+      return (transcript: '', reply: msg, callPrompt: null);
+    }
+
+    // 3. Execute smart normalized local action or local Qwen2.5 LLM
+    holoState.value = AssistantHoloState.executing;
+    statusText.value = 'Processing: "$transcript"';
+    final routed = await _router.execute(
+      transcript,
+      principal: ActionPrincipal.interactiveUi,
+    );
+
+    if (routed.requiresCallConfirmation && routed.callConfirmation != null) {
+      final first = routed.callConfirmation!.contacts.first;
+      final prompt = PendingVoiceCall(
+        request: routed.callConfirmation!,
+        selected: first,
+        directCallEligible: routed.directCallEligible,
+      );
+      pendingCall.value = prompt;
+      lastReply.value = routed.message;
+      holoState.value = AssistantHoloState.speaking;
+      statusText.value = routed.message;
+      if (speakReply) await _speakGuarded(routed.message);
+      return (transcript: rawTranscript.trim(), reply: routed.message, callPrompt: prompt);
+    }
+
+    String reply;
+    if (routed.handled) {
+      reply = routed.message;
+    } else {
+      final selectedLlm = await LocalRuntimePreferences.instance.readSelectedModelPath();
+      if (selectedLlm == null) {
+        reply = 'No local LLM connected. Open Model Manager to download Qwen2.5 0.5B.';
+      } else {
+        holoState.value = AssistantHoloState.interpretingCommand;
+        statusText.value = 'Thinking locally…';
+        if (LocalLlmService.instance.activePath != selectedLlm) {
+          await LocalLlmService.instance.load(selectedLlm);
+        }
+        reply = await LocalLlmService.instance.generate(transcript);
+      }
+    }
+
+    lastReply.value = reply;
+    holoState.value = AssistantHoloState.speaking;
+    statusText.value = reply;
+    if (speakReply) await _speakGuarded(reply);
+    return (transcript: rawTranscript.trim(), reply: reply, callPrompt: null);
+  }
+
+  /// Gentle silence trim keeping a 160 ms head/tail pad so short words like
+  /// "call mummy" or "yes" are never clipped before Whisper decoding.
+  static Float32List _trimCommandAudio(Float32List audio) {
+    final core = OwnerVoiceService.energyTrim(audio, frame: 320, rmsFloor: 0.008);
+    if (core.isEmpty) return audio;
+    const pad = 2560; // 160 ms at 16 kHz
+    final out = Float32List(core.length + pad * 2);
+    out.setRange(pad, pad + core.length, core);
+    return out;
   }
 
   Future<({String encoder, String decoder, String tokens})?> _findAsrModel() async {
@@ -387,65 +640,6 @@ class NoryxVoiceAssistantService {
         }
       });
 
-  Future<void> _speakIfTtsInstalled(String text) async {
-    final clean = text.trim();
-    if (clean.isEmpty) return;
-    final ttsCfg = await _findTtsModel();
-    if (ttsCfg == null) return;
-    try {
-      final shortText = clean.length > 280 ? '${clean.substring(0, 277)}…' : clean;
-      final audio = await Isolate.run<({List<double> samples, int sampleRate})>(() async {
-        await sherpa.initBindingsAsync();
-        final tts = sherpa.OfflineTts(
-          sherpa.OfflineTtsConfig(
-            model: sherpa.OfflineTtsModelConfig(
-              vits: sherpa.OfflineTtsVitsModelConfig(
-                model: ttsCfg.model,
-                tokens: ttsCfg.tokens,
-                dataDir: ttsCfg.dataDir,
-              ),
-              numThreads: 2,
-              provider: 'cpu',
-            ),
-          ),
-        );
-        try {
-          final generated = tts.generate(text: shortText, sid: 0, speed: 1.0);
-          return (
-            samples: generated.samples.map((e) => e.toDouble()).toList(growable: false),
-            sampleRate: generated.sampleRate,
-          );
-        } finally {
-          tts.free();
-        }
-      });
-      if (audio.samples.isNotEmpty) {
-        await _bridge.playPcm(samples: audio.samples, sampleRate: audio.sampleRate);
-      }
-    } catch (_) {}
-  }
-
-  Future<({String model, String tokens, String dataDir})?> _findTtsModel() async {
-    final support = await getApplicationSupportDirectory();
-    final ttsRoot = Directory(p.join(support.path, 'models', 'tts'));
-    if (!await ttsRoot.exists()) return null;
-    final selectedId = await LocalRuntimePreferences.instance.readSelectedRoleModel(ModelRole.tts);
-    final dirs = ttsRoot.listSync(followLinks: false).whereType<Directory>().toList();
-    if (selectedId != null) {
-      dirs.sort((a, b) => p.basename(a.path) == selectedId ? -1 : p.basename(b.path) == selectedId ? 1 : 0);
-    }
-    for (final dir in dirs) {
-      final files = dir.listSync(followLinks: false).whereType<File>().toList();
-      final model = files.where((f) => p.basename(f.path).endsWith('.onnx')).firstOrNull;
-      final tok = files.where((f) => p.basename(f.path) == 'tokens.txt').firstOrNull;
-      final espeak = Directory(p.join(dir.path, 'espeak-ng-data'));
-      if (model != null && tok != null && await espeak.exists()) {
-        return (model: model.path, tokens: tok.path, dataDir: espeak.path);
-      }
-    }
-    return null;
-  }
-
   Future<void> dismissOverlay() async {
     overlayOpen.value = false;
     try { await _bridge.dismissWakeOverlay(); } catch (_) {}
@@ -454,7 +648,9 @@ class NoryxVoiceAssistantService {
   Future<void> stop() async {
     isArmed.value = false;
     _capturingCommand = false;
+    _awaitingCallReply = false;
     _processingTurn = false;
+    pendingCall.value = null;
     _cmdBuffer.clear();
     audioEnergy.value = 0.0;
     holoState.value = AssistantHoloState.idle;
@@ -465,7 +661,7 @@ class NoryxVoiceAssistantService {
     if (captureId != null) {
       try { await _bridge.stopVoiceCapture(captureId: captureId); } catch (_) {}
     }
-    try { await _bridge.stopPcm(); } catch (_) {}
+    await _tts.stop();
     await _audioSub?.cancel();
     _audioSub = null;
     await _kwsSub?.cancel();

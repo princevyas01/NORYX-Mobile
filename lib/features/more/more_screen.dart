@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../contacts/saved_contacts_screen.dart';
 import '../emails/emails_screen.dart';
 import '../integrated/noryx_gemini_settings_screen.dart';
 import '../integrated/noryx_gmail_access_screen.dart';
@@ -25,6 +26,12 @@ class MoreScreen extends StatelessWidget {
         body: ListView(
           padding: const EdgeInsets.all(14),
           children: [
+            _Entry(
+              icon: Icons.contacts_outlined,
+              title: 'Quick Contacts',
+              subtitle: 'Add personal names & aliases (e.g. Mummy) for fast verbal direct calling',
+              onTap: () => _open(context, const SavedContactsScreen()),
+            ),
             _Entry(
               icon: Icons.bolt_outlined,
               title: 'Operating agent (M016)',

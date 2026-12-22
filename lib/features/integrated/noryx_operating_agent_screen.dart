@@ -160,7 +160,7 @@ class _NoryxOperatingAgentScreenState extends State<NoryxOperatingAgentScreen> {
         children: [
           if (_status != null)
             Card(
-              color: _isError ? Colors.red.withValues(alpha: 0.16) : Colors.cyan.withValues(alpha: 0.12),
+              color: _isError ? const Color(0xFFFEE2E2) : const Color(0xFFFFF3C4),
               child: Padding(
                 padding: const EdgeInsets.all(12),
                 child: Text(_status!),

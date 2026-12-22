@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/models/noryx_state.dart';
 import '../../core/services/action_router.dart';
@@ -9,7 +10,10 @@ import '../../core/services/action_security_service.dart';
 import '../../core/services/gemini_service.dart';
 import '../../core/services/local_llm_service.dart';
 import '../../core/services/local_runtime_preferences.dart';
+import '../../core/services/noryx_tts_service.dart';
+import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
+import '../contacts/saved_contacts_screen.dart';
 import '../models/models_screen.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -24,10 +28,17 @@ class _ChatScreenState extends State<ChatScreen> {
   final _router = ActionRouter();
   final _gemini = GeminiService();
   final _localLlm = LocalLlmService.instance;
+  final _tts = NoryxTtsService.instance;
+  final _voice = NoryxVoiceAssistantService.instance;
   final _messages = <({bool user, String text})>[
-    (user: false, text: 'NORYX is ready. Deterministic local phone actions work immediately. Download & connect a local GGUF in Model Manager for private text reasoning.'),
+    (
+      user: false,
+      text:
+          'NORYX is ready. Tap the mic to speak, or type a command like "Open WhatsApp" or "Call Mummy" (add names in Quick Contacts first). Replies are spoken aloud offline.',
+    ),
   ];
   bool _busy = false;
+  bool _listeningVoice = false;
   String? _selectedModelName;
 
   @override
@@ -65,6 +76,51 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _messages.add((user: user, text: text)));
   }
 
+  Future<void> _speakReply(String text) async {
+    if (!_tts.voiceRepliesEnabled.value) return;
+    await _tts.speak(text);
+  }
+
+  Future<void> _talkTurn() async {
+    if (_busy || _listeningVoice) return;
+    var mic = await Permission.microphone.status;
+    if (!mic.isGranted) mic = await Permission.microphone.request();
+    var notif = await Permission.notification.status;
+    if (!notif.isGranted) notif = await Permission.notification.request();
+    if (!mic.isGranted || !notif.isGranted) {
+      _add(false, 'Grant Microphone and Notification permissions first to speak commands.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _listeningVoice = true;
+    });
+    try {
+      final outcome = await _voice.captureAndRunChatVoiceTurn();
+      if (outcome.transcript.isNotEmpty) {
+        _add(true, '🎤 ${outcome.transcript}');
+      }
+      _add(false, outcome.reply);
+      final pending = outcome.callPrompt;
+      if (pending != null && mounted) {
+        await _confirmCall(
+          pending.request,
+          directCallEligible: pending.directCallEligible,
+          preselected: pending.selected,
+        );
+      }
+    } catch (e) {
+      _add(false, 'Voice command failed: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _listeningVoice = false;
+        });
+      }
+    }
+  }
+
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty || _busy) return;
@@ -74,27 +130,35 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final result = await _router.execute(text, principal: ActionPrincipal.interactiveUi);
       if (result.requiresCallConfirmation && result.callConfirmation != null) {
-        await _confirmCall(result.callConfirmation!);
+        await _confirmCall(
+          result.callConfirmation!,
+          directCallEligible: result.directCallEligible,
+        );
       } else if (!result.handled) {
         try {
           final selectedPath = await LocalRuntimePreferences.instance.readSelectedModelPath();
           if (selectedPath == null) {
             _add(false, result.message);
+            await _speakReply(result.message);
           } else {
             if (_localLlm.activePath != selectedPath) {
               _add(false, 'Loading your selected local model on demand. No network request will be made.');
               await _localLlm.load(selectedPath);
             }
-            _add(false, 'Running local reasoning. Device-control tools are not exposed to the language model.');
             final answer = await _localLlm.generate(text);
-            _add(false, answer.isEmpty ? 'The local model returned no text.' : answer);
+            final reply = answer.isEmpty ? 'The local model returned no text.' : answer;
+            _add(false, reply);
+            await _speakReply(reply);
           }
         } catch (error) {
-          _add(false, 'Local inference failed. No automatic cloud fallback was attempted. Details: $error');
+          final msg = 'Local inference failed. No automatic cloud fallback was attempted. Details: $error';
+          _add(false, msg);
+          await _speakReply('Local inference failed.');
         }
       } else {
         if (_localLlm.isLoaded) await _localLlm.unload();
         _add(false, result.message);
+        await _speakReply(result.message);
       }
     } catch (error) {
       _add(false, 'Action failed: $error');
@@ -103,12 +167,16 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future<void> _confirmCall(PendingCallConfirmation request) async {
-    ContactMatch? selected;
-    if (request.contacts.length == 1) {
+  Future<void> _confirmCall(
+    PendingCallConfirmation request, {
+    bool directCallEligible = false,
+    ContactMatch? preselected,
+  }) async {
+    ContactMatch? selected = preselected;
+    if (selected == null && request.contacts.length == 1) {
       selected = request.contacts.first;
     } else {
-      selected = await showDialog<ContactMatch>(
+      selected ??= await showDialog<ContactMatch>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Choose contact'),
@@ -138,27 +206,30 @@ class _ChatScreenState extends State<ChatScreen> {
     final chosen = selected;
     if (chosen == null || !mounted) {
       await _router.cancelCall(request, principal: ActionPrincipal.interactiveUi);
-      if (mounted) _add(false, 'Call cancelled. No dialer was opened.');
+      if (mounted) _add(false, 'Call cancelled.');
       return;
     }
 
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Confirm call'),
+        title: Text(directCallEligible ? 'Call ${chosen.name}?' : 'Confirm call'),
         content: Text(
-          'Resolved target: ${chosen.name}\nNumber: ${chosen.number}\n\n'
-          'Open the Android dialer for this exact number? NORYX will not place the call. '
-          'This approval expires in two minutes and can be used once.',
+          directCallEligible
+              ? 'Call ${chosen.name} (${chosen.number}) directly now?'
+              : 'Target: ${chosen.name}\nNumber: ${chosen.number}\n\n'
+                  'Grant Phone Calls permission in Quick Contacts to dial directly, '
+                  'or tap below to open the Android dialer.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          FilledButton.icon(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Open dialer'),
+            icon: const Icon(Icons.call, size: 18),
+            label: Text(directCallEligible ? 'Call now' : 'Open dialer'),
           ),
         ],
       ),
@@ -173,8 +244,11 @@ class _ChatScreenState extends State<ChatScreen> {
       selected: chosen,
       principal: ActionPrincipal.interactiveUi,
       userConfirmed: approved == true,
+      preferDirectCall: directCallEligible,
     );
+    _voice.pendingCall.value = null;
     _add(false, result.message);
+    await _speakReply(result.message);
   }
 
   Future<void> _askGemini() async {
@@ -260,7 +334,52 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) => Column(children: [
-    Padding(padding: const EdgeInsets.fromLTRB(20, 18, 20, 8), child: Row(children: [const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('COMMAND', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)), SizedBox(height: 3), Text('Local actions first. No silent cloud fallback.', style: TextStyle(color: NoryxTheme.muted, fontSize: 12))])), Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(12)), child: const Icon(Icons.shield_outlined, color: NoryxTheme.cyan))])),
+    Padding(
+      padding: const EdgeInsets.fromLTRB(20, 18, 14, 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('COMMAND', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 3),
+                ValueListenableBuilder<String>(
+                  valueListenable: _tts.activeEngineLabel,
+                  builder: (_, engine, _) => Text(
+                    'Voice: $engine · Local first',
+                    style: const TextStyle(color: NoryxTheme.muted, fontSize: 11),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Quick Contacts',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const SavedContactsScreen()),
+            ),
+            icon: const Icon(Icons.contacts_outlined, color: NoryxTheme.ink),
+          ),
+          ValueListenableBuilder<bool>(
+            valueListenable: _tts.voiceRepliesEnabled,
+            builder: (_, on, _) => IconButton(
+              tooltip: on ? 'Voice replies ON' : 'Voice replies OFF',
+              onPressed: () {
+                _tts.voiceRepliesEnabled.value = !on;
+                if (on) _tts.stop();
+              },
+              icon: Icon(
+                on ? Icons.volume_up_outlined : Icons.volume_off_outlined,
+                color: on ? NoryxTheme.success : NoryxTheme.inkTertiary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
     Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: InkWell(
@@ -272,12 +391,12 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
-            color: NoryxTheme.surfaceAlt,
-            borderRadius: BorderRadius.circular(12),
+            color: NoryxTheme.surface,
+            borderRadius: BorderRadius.circular(14),
             border: Border.all(
               color: _selectedModelName != null
-                  ? Colors.greenAccent.withValues(alpha: 0.35)
-                  : NoryxTheme.cyan.withValues(alpha: 0.25),
+                  ? NoryxTheme.success.withValues(alpha: 0.35)
+                  : NoryxTheme.hairline,
             ),
           ),
           child: Row(
@@ -285,7 +404,7 @@ class _ChatScreenState extends State<ChatScreen> {
               Icon(
                 _selectedModelName != null ? Icons.check_circle_outline : Icons.download_outlined,
                 size: 16,
-                color: _selectedModelName != null ? Colors.greenAccent : NoryxTheme.cyan,
+                color: _selectedModelName != null ? NoryxTheme.success : NoryxTheme.ink,
               ),
               const SizedBox(width: 8),
               Expanded(
@@ -295,7 +414,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       : 'No local LLM connected · Tap to download inside NORYX',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                  style: const TextStyle(fontSize: 11, color: NoryxTheme.inkSecondary),
                 ),
               ),
               const Icon(Icons.chevron_right, size: 16, color: NoryxTheme.muted),
@@ -307,11 +426,57 @@ class _ChatScreenState extends State<ChatScreen> {
     const SizedBox(height: 6),
     Expanded(child: ListView.builder(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10), itemCount: _messages.length, itemBuilder: (context, index) {
       final message = _messages[index];
-      return Align(alignment: message.user ? Alignment.centerRight : Alignment.centerLeft, child: Container(constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .86), margin: const EdgeInsets.only(bottom: 10), padding: const EdgeInsets.all(14), decoration: BoxDecoration(color: message.user ? const Color(0xFF17384A) : NoryxTheme.surface, borderRadius: BorderRadius.circular(16), border: Border.all(color: message.user ? NoryxTheme.cyan.withValues(alpha: .2) : Colors.white.withValues(alpha: .05))), child: SelectableText(message.text, style: const TextStyle(height: 1.4))));
+      return Align(
+        alignment: message.user ? Alignment.centerRight : Alignment.centerLeft,
+        child: Container(
+          constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .84),
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: message.user ? NoryxTheme.ink : NoryxTheme.surface,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: message.user ? NoryxTheme.ink : NoryxTheme.hairline),
+          ),
+          child: SelectableText(
+            message.text,
+            style: TextStyle(
+              height: 1.42,
+              color: message.user ? Colors.white : NoryxTheme.ink,
+            ),
+          ),
+        ),
+      );
     })),
     if (_busy) const LinearProgressIndicator(minHeight: 2),
     Padding(padding: const EdgeInsets.fromLTRB(14, 10, 14, 14), child: Column(children: [
-      TextField(controller: _input, minLines: 1, maxLines: 4, textInputAction: TextInputAction.send, onSubmitted: (_) => _send(), decoration: const InputDecoration(hintText: 'Try “Open WhatsApp” or “Call Dad”…', prefixIcon: Icon(Icons.terminal),)),
+      Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _input,
+              minLines: 1,
+              maxLines: 4,
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) => _send(),
+              decoration: const InputDecoration(
+                hintText: 'Try “Open WhatsApp” or “Call Mummy”…',
+                prefixIcon: Icon(Icons.terminal),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton.filled(
+            style: IconButton.styleFrom(
+              backgroundColor: _listeningVoice ? NoryxTheme.danger : NoryxTheme.solarGold,
+              foregroundColor: _listeningVoice ? Colors.white : NoryxTheme.ink,
+              minimumSize: const Size(48, 48),
+            ),
+            tooltip: 'Speak command',
+            onPressed: _busy ? null : _talkTurn,
+            icon: Icon(_listeningVoice ? Icons.hearing : Icons.mic),
+          ),
+        ],
+      ),
       const SizedBox(height: 8),
       Row(children: [Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _askGemini, icon: const Icon(Icons.cloud_outlined), label: const Text('Ask Gemini'))), const SizedBox(width: 8), Expanded(child: FilledButton.icon(onPressed: _busy ? null : _send, icon: const Icon(Icons.play_arrow_rounded), label: const Text('Run local')))]),
     ])),

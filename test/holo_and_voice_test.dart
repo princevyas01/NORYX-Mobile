@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:noryx_mobile/core/models/kws_model_pack.dart';
 import 'package:noryx_mobile/core/models/recommended_model_catalog.dart';
+import 'package:noryx_mobile/core/services/noryx_tts_service.dart';
 import 'package:noryx_mobile/core/services/owner_voice_service.dart';
 import 'package:noryx_mobile/features/holo/noryx_holo_controller.dart';
 import 'package:noryx_mobile/features/holo/noryx_holo_dataset.dart';
@@ -85,6 +86,15 @@ void main() {
       expect(
         KwsModelPack.incompatibleEncoderSha256,
         contains('7d5a25fbc14b423074fe0c58e1be388ccf3f1a815c649980232a0c47f81875e4'),
+      );
+    });
+  });
+
+  group('NoryxTtsService text sanitizer', () {
+    test('strips markdown/URLs and expands percent for natural offline speech', () {
+      expect(
+        NoryxTtsService.prepareForSpeech('**Battery:** 85% · See https://example.com'),
+        'Battery: 85 percent , See link',
       );
     });
   });

@@ -40,7 +40,7 @@ class NoryxHoloEntity extends StatefulWidget {
 
 class _NoryxHoloEntityState extends State<NoryxHoloEntity>
     with SingleTickerProviderStateMixin {
-  static const int _res = 196;
+  static const int _res = 384;
   static const int _nPix = _res * _res;
   static const double _camDist = 3.1;
 
@@ -267,17 +267,17 @@ class _NoryxHoloEntityState extends State<NoryxHoloEntity>
         final vi = inten * 0.88;
         final vh = vi * heat[i];
         final cIdx = py * _res + px;
-        // 5-tap Gaussian splat identical to holo_entity.py
-        _hdrBuf[cIdx] += vi * 0.60;
-        _heatBuf[cIdx] += vh * 0.60;
-        _hdrBuf[cIdx - 1] += vi * 0.10;
-        _heatBuf[cIdx - 1] += vh * 0.10;
-        _hdrBuf[cIdx + 1] += vi * 0.10;
-        _heatBuf[cIdx + 1] += vh * 0.10;
-        _hdrBuf[cIdx - _res] += vi * 0.10;
-        _heatBuf[cIdx - _res] += vh * 0.10;
-        _hdrBuf[cIdx + _res] += vi * 0.10;
-        _heatBuf[cIdx + _res] += vh * 0.10;
+        // Tight crisp HDR splat tuned for 384x384 high-DPI sharpness
+        _hdrBuf[cIdx] += vi * 0.80;
+        _heatBuf[cIdx] += vh * 0.80;
+        _hdrBuf[cIdx - 1] += vi * 0.05;
+        _heatBuf[cIdx - 1] += vh * 0.05;
+        _hdrBuf[cIdx + 1] += vi * 0.05;
+        _heatBuf[cIdx + 1] += vh * 0.05;
+        _hdrBuf[cIdx - _res] += vi * 0.05;
+        _heatBuf[cIdx - _res] += vh * 0.05;
+        _hdrBuf[cIdx + _res] += vi * 0.05;
+        _heatBuf[cIdx + _res] += vh * 0.05;
       }
 
       // Exact filmic molten-gold tone map with obsidian pupil aperture
@@ -398,7 +398,76 @@ class _HoloLineOverlayPainter extends CustomPainter {
         img,
         src,
         dst,
-        Paint()..filterQuality = FilterQuality.low,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    }
+
+    // 1b. Native-resolution crisp vector starlight dust pass (prevents any DPR blur)
+    final tiltX0 = 0.24 + 0.08 * math.sin(baseAngle * 0.65);
+    final tiltY0 = baseAngle;
+    final tiltZ0 = -0.10 + 0.06 * math.cos(baseAngle * 0.45);
+    final gVec = _rotMat(tiltX0, tiltY0, tiltZ0);
+    final pos = dataset.positions;
+    final layers = dataset.layers;
+    final sparkPtsHot = <Offset>[];
+    final sparkPtsGold = <Offset>[];
+    const sparkCam = 3.1;
+    final orbCa0 = Float32List(4);
+    final orbSa0 = Float32List(4);
+    final orbCw0 = Float32List(4);
+    final orbSw0 = Float32List(4);
+    for (var i = 0; i < 4; i++) {
+      final ang = orbitAngles[i] * (1.0 - 0.55 * params.ringAlignment);
+      final wob = 0.09 * math.sin(ang * 1.25 + i * 1.4) * (1.0 - 0.7 * params.ringAlignment);
+      orbCa0[i] = math.cos(ang);
+      orbSa0[i] = math.sin(ang);
+      orbCw0[i] = math.cos(wob);
+      orbSw0[i] = math.sin(wob);
+    }
+    for (var i = 0; i < dataset.pointCount; i += 3) {
+      final lid = layers[i];
+      var x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
+      if (lid >= layerOrbitEquator && lid <= layerOrbitInner) {
+        final oi = lid - layerOrbitEquator;
+        final rx = x * orbCa0[oi] - y * orbSa0[oi];
+        final ry = x * orbSa0[oi] + y * orbCa0[oi];
+        x = rx;
+        y = ry * orbCw0[oi] - z * orbSw0[oi];
+        z = ry * orbSw0[oi] + z * orbCw0[oi];
+      }
+      final gx = gVec[0] * x + gVec[1] * y + gVec[2] * z;
+      final gy = gVec[3] * x + gVec[4] * y + gVec[5] * z;
+      final gz = gVec[6] * x + gVec[7] * y + gVec[8] * z;
+      if (gz < -0.55) continue;
+      final ps = sparkCam / (sparkCam - gz * 0.72);
+      final pt = Offset(cx + gx * radius * ps, cy - gy * radius * ps);
+      if (lid == layerCore || (lid >= layerOrbitEquator && lid <= layerOrbitInner && i % 6 == 0)) {
+        sparkPtsHot.add(pt);
+      } else {
+        sparkPtsGold.add(pt);
+      }
+    }
+    final sparkScale = side / 260.0;
+    if (sparkPtsGold.isNotEmpty) {
+      canvas.drawPoints(
+        ui.PointMode.points,
+        sparkPtsGold,
+        Paint()
+          ..color = const Color.fromARGB(185, 255, 198, 72)
+          ..strokeWidth = 1.15 * sparkScale
+          ..strokeCap = StrokeCap.round
+          ..blendMode = BlendMode.plus,
+      );
+    }
+    if (sparkPtsHot.isNotEmpty) {
+      canvas.drawPoints(
+        ui.PointMode.points,
+        sparkPtsHot,
+        Paint()
+          ..color = const Color.fromARGB(220, 255, 240, 178)
+          ..strokeWidth = 1.35 * sparkScale
+          ..strokeCap = StrokeCap.round
+          ..blendMode = BlendMode.plus,
       );
     }
 
@@ -420,12 +489,12 @@ class _HoloLineOverlayPainter extends CustomPainter {
         : Color.fromARGB(a, r, gr, b);
 
     final paints = <Paint>[
-      Paint()..color = tint(255, 206, 84, 118)..strokeWidth = 1.45 * scale..blendMode = BlendMode.plus,
-      Paint()..color = tint(218, 134, 24, 62)..strokeWidth = 1.0 * scale..blendMode = BlendMode.plus,
-      Paint()..color = tint(255, 218, 114, 115)..strokeWidth = 1.35 * scale..blendMode = BlendMode.plus,
-      Paint()..color = tint(225, 152, 36, 62)..strokeWidth = 0.95 * scale..blendMode = BlendMode.plus,
-      Paint()..color = tint(246, 178, 52, 86)..strokeWidth = 0.95 * scale..blendMode = BlendMode.plus,
-      Paint()..color = tint(188, 102, 16, 48)..strokeWidth = 0.75 * scale..blendMode = BlendMode.plus,
+      Paint()..color = tint(255, 214, 96, 138)..strokeWidth = 0.95 * scale..blendMode = BlendMode.plus,
+      Paint()..color = tint(218, 138, 28, 78)..strokeWidth = 0.65 * scale..blendMode = BlendMode.plus,
+      Paint()..color = tint(255, 224, 126, 130)..strokeWidth = 0.90 * scale..blendMode = BlendMode.plus,
+      Paint()..color = tint(225, 152, 36, 74)..strokeWidth = 0.60 * scale..blendMode = BlendMode.plus,
+      Paint()..color = tint(246, 182, 58, 102)..strokeWidth = 0.62 * scale..blendMode = BlendMode.plus,
+      Paint()..color = tint(188, 106, 18, 56)..strokeWidth = 0.48 * scale..blendMode = BlendMode.plus,
     ];
     final buckets = List.generate(6, (_) => <Offset>[]);
 

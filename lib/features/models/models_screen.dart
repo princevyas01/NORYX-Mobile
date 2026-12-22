@@ -468,7 +468,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   _roleCatalogCard(
                     role: ModelRole.kws,
                     badge: 'HEY NORYX LIVE',
-                    badgeColor: Colors.greenAccent,
+                    badgeColor: NoryxTheme.success,
                     subtitle:
                         'Installs Zipformer2 + all 12 verified "HEY NORYX" phonetic variants from desktop j2.0. Auto-connects to Home → Arm Hey NORYX & Security Centre.',
                   ),
@@ -476,7 +476,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   _roleCatalogCard(
                     role: ModelRole.speaker,
                     badge: 'ENROLLMENT LIVE',
-                    badgeColor: const Color(0xFFF5B84B),
+                    badgeColor: NoryxTheme.goldInk,
                     subtitle:
                         'Powers real 5-sample owner voice enrollment & cosine matching inside Security Centre (encrypted via Android Keystore). Personalization only — NEVER authorizes calls.',
                   ),
@@ -484,7 +484,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   _roleCatalogCard(
                     role: ModelRole.asr,
                     badge: 'WHISPER FFI LIVE',
-                    badgeColor: Colors.greenAccent,
+                    badgeColor: NoryxTheme.success,
                     subtitle:
                         'Multilingual offline speech-to-text (English, Hindi, Marathi, Hinglish) executed via sherpa-onnx when Hey NORYX wakes.',
                   ),
@@ -499,10 +499,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.tts,
-                    badge: 'PIPER FFI LIVE',
-                    badgeColor: Colors.greenAccent,
+                    badge: 'KOKORO + PIPER LIVE',
+                    badgeColor: NoryxTheme.success,
                     subtitle:
-                        'Offline neural voice playback via Android AudioTrack (English & Hindi). Note: no official Marathi Piper voice exists in sherpa-onnx releases yet.',
+                        'Offline neural voice playback with bundled verified lexicon-en-us.txt (Kokoro v0.19 & Piper). Includes strictly-offline Android voice fallback for immediate replies & Hindi text.',
                   ),
                   const SizedBox(height: 12),
                   _safetyBoundariesCard(),
@@ -553,7 +553,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
               children: [
                 Icon(
                   connectedLlmName != null ? Icons.check_circle : Icons.radio_button_unchecked,
-                  color: connectedLlmName != null ? Colors.greenAccent : NoryxTheme.muted,
+                  color: connectedLlmName != null ? NoryxTheme.success : NoryxTheme.inkTertiary,
                   size: 18,
                 ),
                 const SizedBox(width: 8),
@@ -623,7 +623,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
             _sectionHeader(
               'LOCAL LANGUAGE MODEL (LLM)',
               badge: 'CPU RUNTIME LIVE',
-              badgeColor: Colors.greenAccent,
+              badgeColor: NoryxTheme.success,
             ),
             const SizedBox(height: 6),
             const Text(
@@ -701,7 +701,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         color: NoryxTheme.surfaceAlt,
         borderRadius: BorderRadius.circular(12),
         border: isConnected
-            ? Border.all(color: Colors.greenAccent.withValues(alpha: 0.5))
+            ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45))
             : null,
       ),
       child: Column(
@@ -713,9 +713,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
                 child: Text(item.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
               ),
               if (isConnected)
-                _miniChip('CONNECTED', Colors.greenAccent)
+                _miniChip('CONNECTED', NoryxTheme.success)
               else if (isDownloaded)
-                _miniChip('DOWNLOADED', NoryxTheme.cyan),
+                _miniChip('DOWNLOADED', NoryxTheme.ink),
             ],
           ),
           const SizedBox(height: 4),
@@ -734,7 +734,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
             ),
           ],
           const SizedBox(height: 4),
-          Text(item.summary, style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3)),
+          Text(item.summary, style: const TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.3)),
           if (metadata != null) ...[
             const SizedBox(height: 6),
             _ReportLine('GGUF', 'v${metadata.version} · ${metadata.architecture ?? "?"} · ${metadata.quantizationLabel} · ctx ${metadata.contextLength ?? "?"}'),
@@ -744,7 +744,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
             Text(
               assessment.accepted ? 'RAM check: PASS' : 'RAM check: BLOCKED (${assessment.reason})',
               style: TextStyle(
-                color: assessment.accepted ? Colors.greenAccent : Colors.orangeAccent,
+                color: assessment.accepted ? NoryxTheme.success : NoryxTheme.warning,
                 fontSize: 10,
                 fontWeight: FontWeight.w700,
               ),
@@ -828,7 +828,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
       decoration: BoxDecoration(
         color: NoryxTheme.surfaceAlt,
         borderRadius: BorderRadius.circular(12),
-        border: isConnected ? Border.all(color: Colors.greenAccent.withValues(alpha: 0.5)) : null,
+        border: isConnected ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45)) : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -836,7 +836,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
           Row(
             children: [
               Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12))),
-              _miniChip(isConnected ? 'CONNECTED' : 'DOWNLOADED', isConnected ? Colors.greenAccent : NoryxTheme.cyan),
+              _miniChip(isConnected ? 'CONNECTED' : 'DOWNLOADED', isConnected ? NoryxTheme.success : NoryxTheme.ink),
             ],
           ),
           FutureBuilder<int>(
@@ -920,7 +920,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         color: NoryxTheme.surfaceAlt,
         borderRadius: BorderRadius.circular(12),
         border: isConnected
-            ? Border.all(color: Colors.greenAccent.withValues(alpha: 0.45))
+            ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45))
             : null,
       ),
       child: Column(
@@ -932,9 +932,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
                 child: Text(entry.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
               ),
               if (isConnected)
-                _miniChip('CONNECTED', Colors.greenAccent)
+                _miniChip('CONNECTED', NoryxTheme.success)
               else if (isDownloaded)
-                _miniChip('DOWNLOADED', NoryxTheme.cyan),
+                _miniChip('DOWNLOADED', NoryxTheme.ink),
             ],
           ),
           const SizedBox(height: 4),
@@ -943,7 +943,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
             style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
           ),
           const SizedBox(height: 4),
-          Text(entry.summary, style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3)),
+          Text(entry.summary, style: const TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.3)),
           const SizedBox(height: 8),
           if (isDownloading)
             _progressRow(progress)
@@ -955,7 +955,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   entry.role == ModelRole.kws
                       ? 'READY IN SECURITY CENTRE'
                       : 'SHA-256 VERIFIED · STORED',
-                  Colors.greenAccent,
+                  NoryxTheme.success,
                 ),
                 TextButton.icon(
                   onPressed: busy || _workingPath != null ? null : () => _deleteRoleModel(entry),
@@ -1144,7 +1144,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                 '• Text-only local LLM: no access to calls, SMS, email, contacts, apps, or settings.\n'
                 '• Speaker matching is personalization only — never authentication or call authorization.\n'
                 '• No silent Gemini cloud fallback and zero telemetry.',
-                style: TextStyle(color: Colors.white70, fontSize: 11, height: 1.45),
+                style: TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.45),
               ),
             ],
           ),

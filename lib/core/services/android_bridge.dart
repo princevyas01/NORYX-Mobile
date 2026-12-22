@@ -18,6 +18,30 @@ class AndroidBridge {
   Future<void> playPcm({required List<double> samples, required int sampleRate}) =>
       _channel.invokeMethod<void>('playPcm', {'samples': samples, 'sampleRate': sampleRate});
   Future<void> stopPcm() => _channel.invokeMethod<void>('stopPcm');
+  Future<bool> speakOfflineSystemTts({
+    required String text,
+    String langTag = '',
+    double speed = 1.0,
+  }) async =>
+      await _channel.invokeMethod<bool>('speakOfflineSystemTts', {
+        'text': text,
+        'langTag': langTag,
+        'speed': speed,
+      }) ??
+      false;
+  Future<void> stopOfflineSystemTts() => _channel.invokeMethod<void>('stopOfflineSystemTts');
+  Future<bool> hasCallPhonePermission() async =>
+      await _channel.invokeMethod<bool>('hasCallPhonePermission') ?? false;
+  Future<void> placeDirectCall(String number) =>
+      _channel.invokeMethod<void>('placeDirectCall', {'number': number});
+  Future<bool> setTorch(bool enabled) async =>
+      await _channel.invokeMethod<bool>('setTorch', {'enabled': enabled}) ?? false;
+  Future<String> playMusic(String query, {String packageName = 'com.vibeflow.music_player'}) async =>
+      await _channel.invokeMethod<String>('playMusic', {
+        'query': query,
+        'packageName': packageName,
+      }) ??
+      'launched_only';
   Future<void> triggerWakeOverlay({String label = 'Hey NORYX'}) =>
       _channel.invokeMethod<void>('triggerWakeOverlay', {'label': label});
   Future<void> dismissWakeOverlay() => _channel.invokeMethod<void>('dismissWakeOverlay');

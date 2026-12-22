@@ -6,6 +6,7 @@ import 'package:noryx_mobile/core/models/noryx_state.dart';
 import 'package:noryx_mobile/core/services/action_router.dart';
 import 'package:noryx_mobile/core/services/action_security_service.dart';
 import 'package:noryx_mobile/core/services/android_bridge.dart';
+import 'package:noryx_mobile/core/storage/noryx_database.dart';
 
 void main() {
   group('ActionRouter security integration', () {
@@ -223,14 +224,95 @@ void main() {
       expect(result.callConfirmation, isNull);
       expect(bridge.dialerCalls, 0);
     });
+
+    test('normalizes Whisper punctuation, wake phrases, fillers, and Hinglish calls', () {
+      expect(ActionRouter.normalizeSpokenCommand('Hey Noryx, open WhatsApp.'), 'open WhatsApp');
+      expect(ActionRouter.normalizeSpokenCommand('[BLANK_AUDIO] Please open YouTube?'), 'open YouTube');
+      expect(ActionRouter.normalizeSpokenCommand('Mummy ko call karo.'), 'call Mummy');
+      expect(ActionRouter.normalizeSpokenCommand('WhatsApp kholo!'), 'open WhatsApp');
+      expect(ActionRouter.normalizeSpokenCommand('Kesariya bajao.'), 'play Kesariya');
+    });
+
+    test('routes music playback commands directly to SpinWave external package', () async {
+      final res = await router.execute(
+        'Go to music player and play Believer.',
+        principal: ActionPrincipal.interactiveUi,
+      );
+      expect(bridge.lastMusicQuery, 'Believer');
+      expect(res.message, contains('SpinWave'));
+    });
+
+    test('prefers in-app Quick Contacts over Android ContactsContract and places direct call only after confirmation', () async {
+      final savedRouter = ActionRouter(
+        bridge: bridge,
+        auditWriter: (event, details) async {
+          auditEvents.add({'event': event, ...details});
+        },
+        savedContactLookup: (query) async => query.toLowerCase() == 'mummy'
+            ? [
+                const SavedContact(
+                  id: 7,
+                  name: 'Mummy',
+                  aliases: 'mom, maa',
+                  phoneNumber: '+919811112222',
+                  directCallAllowed: true,
+                  createdAt: 0,
+                  updatedAt: 0,
+                ),
+              ]
+            : const [],
+        directCallPermissionChecker: () async => true,
+      );
+
+      final pending = await savedRouter.execute(
+        'Hey Noryx, call Mummy.',
+        principal: ActionPrincipal.interactiveUi,
+      );
+      expect(pending.fromSavedContacts, isTrue);
+      expect(pending.directCallEligible, isTrue);
+      expect(pending.requiresCallConfirmation, isTrue);
+      expect(bridge.resolveCalls, 0); // Never rummaged through Android ContactsContract!
+      expect(bridge.directCalls, 0); // Never dialed before explicit confirmation!
+
+      final done = await savedRouter.confirmCall(
+        request: pending.callConfirmation!,
+        selected: pending.callConfirmation!.contacts.single,
+        principal: ActionPrincipal.interactiveUi,
+        userConfirmed: true,
+        preferDirectCall: pending.directCallEligible,
+      );
+      expect(done.message, contains('Calling Mummy now'));
+      expect(bridge.directCalls, 1);
+      expect(bridge.dialerCalls, 0);
+      expect(bridge.lastDirectNumber, '+919811112222');
+    });
   });
 }
 
 class _FakeAndroidBridge extends AndroidBridge {
   int dialerCalls = 0;
+  int directCalls = 0;
+  int resolveCalls = 0;
   int launchCalls = 0;
   String? lastDialedNumber;
+  String? lastDirectNumber;
+  String? lastMusicQuery;
   Object? launchError;
+
+  @override
+  Future<String> playMusic(String query, {String packageName = 'com.vibeflow.music_player'}) async {
+    lastMusicQuery = query;
+    return 'intent_sent';
+  }
+
+  @override
+  Future<bool> hasCallPhonePermission() async => false;
+
+  @override
+  Future<void> placeDirectCall(String number) async {
+    directCalls++;
+    lastDirectNumber = number;
+  }
 
   @override
   Future<void> openDialer(String number) async {
@@ -246,11 +328,14 @@ class _FakeAndroidBridge extends AndroidBridge {
   }
 
   @override
-  Future<List<ContactMatch>> resolveContacts(String query) async => [
-        const ContactMatch(
-          id: 'contact-42',
-          name: 'Dad',
-          number: '+919876543210',
-        ),
-      ];
+  Future<List<ContactMatch>> resolveContacts(String query) async {
+    resolveCalls++;
+    return [
+      const ContactMatch(
+        id: 'contact-42',
+        name: 'Dad',
+        number: '+919876543210',
+      ),
+    ];
+  }
 }

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/services/noryx_tts_service.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
 import 'noryx_holo_controller.dart';
@@ -29,6 +30,21 @@ class WakeOverlayScreen extends StatelessWidget {
                       letterSpacing: 3.2,
                       fontWeight: FontWeight.w800,
                       fontSize: 16,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  ValueListenableBuilder<String>(
+                    valueListenable: NoryxTtsService.instance.activeEngineLabel,
+                    builder: (_, label, _) => Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: Colors.white10,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        label,
+                        style: const TextStyle(color: Colors.white70, fontSize: 10),
+                      ),
                     ),
                   ),
                   const Spacer(),
@@ -89,6 +105,52 @@ class WakeOverlayScreen extends StatelessWidget {
                         textAlign: TextAlign.center,
                         style: const TextStyle(color: NoryxTheme.cyan, fontSize: 13, height: 1.4),
                       ),
+              ),
+              ValueListenableBuilder<PendingVoiceCall?>(
+                valueListenable: voice.pendingCall,
+                builder: (_, call, _) {
+                  if (call == null) return const SizedBox.shrink();
+                  return Container(
+                    margin: const EdgeInsets.only(top: 14),
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1A1407),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: 0.55)),
+                    ),
+                    child: Column(
+                      children: [
+                        Text(
+                          call.directCallEligible
+                              ? 'Call ${call.selected.name} (${call.selected.number})?'
+                              : 'Open dialer for ${call.selected.name} (${call.selected.number})?',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            OutlinedButton(
+                              onPressed: () => voice.resolvePendingCall(confirmed: false),
+                              child: const Text('Cancel'),
+                            ),
+                            const SizedBox(width: 12),
+                            FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.greenAccent,
+                                foregroundColor: Colors.black,
+                              ),
+                              onPressed: () => voice.resolvePendingCall(confirmed: true),
+                              icon: const Icon(Icons.call, size: 18),
+                              label: Text(call.directCallEligible ? 'Call now' : 'Open dialer'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
               const Spacer(),
               Wrap(

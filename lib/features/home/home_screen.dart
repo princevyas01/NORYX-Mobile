@@ -6,6 +6,7 @@ import '../../core/services/android_bridge.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
 import '../chat/chat_screen.dart';
+import '../contacts/saved_contacts_screen.dart';
 import '../holo/noryx_holo_controller.dart';
 import '../holo/noryx_holo_entity.dart';
 import '../holo/wake_overlay_screen.dart';
@@ -77,28 +78,58 @@ class _HomeScreenState extends State<HomeScreen> {
       onRefresh: _load,
       child: ListView(padding: const EdgeInsets.fromLTRB(20, 18, 20, 28), children: [
         Row(children: [
-          Container(width: 44, height: 44, decoration: BoxDecoration(color: NoryxTheme.surfaceAlt, borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: .35))), child: const Icon(Icons.hub_rounded, color: Color(0xFFF5B84B))),
-          const SizedBox(width: 12),
-          const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('NORYX', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 2.4, fontSize: 21)), Text('MOBILE OPERATING AGENT', style: TextStyle(color: NoryxTheme.muted, fontSize: 10, letterSpacing: 1.4))])),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: NoryxTheme.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: NoryxTheme.hairline),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                CircleAvatar(radius: 4, backgroundColor: NoryxTheme.solarGold),
+                SizedBox(width: 7),
+                Text(
+                  'NORYX · LOCAL',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.1, color: NoryxTheme.ink),
+                ),
+              ],
+            ),
+          ),
+          const Spacer(),
           ValueListenableBuilder<bool>(
             valueListenable: voice.isArmed,
             builder: (_, armed, _) => _StatusPill(
-              label: armed ? 'ARMED' : 'STOPPED',
-              color: armed ? const Color(0xFFF5B84B) : NoryxTheme.muted,
+              label: armed ? 'LISTENING' : 'STOPPED',
+              color: armed ? NoryxTheme.goldInk : NoryxTheme.inkSecondary,
+              bgColor: armed ? NoryxTheme.solarSoft : NoryxTheme.surfaceAlt,
             ),
           ),
         ]),
         const SizedBox(height: 18),
+        const Text(
+          'Assistant',
+          style: TextStyle(fontSize: 32, fontWeight: FontWeight.w700, letterSpacing: -0.9, color: NoryxTheme.ink),
+        ),
+        const SizedBox(height: 2),
+        const Text(
+          'Private on-device voice & operating agent',
+          style: TextStyle(color: NoryxTheme.inkSecondary, fontSize: 13),
+        ),
+        const SizedBox(height: 16),
         Container(
-          padding: const EdgeInsets.all(18),
+          padding: const EdgeInsets.fromLTRB(18, 22, 18, 18),
           decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0xFF0A0908), Color(0xFF050609)],
-            ),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: .22)),
+            color: const Color(0xFF0A0A0C),
+            borderRadius: BorderRadius.circular(26),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.14),
+                blurRadius: 24,
+                offset: const Offset(0, 10),
+              ),
+            ],
           ),
           child: Column(
             children: [
@@ -111,23 +142,23 @@ class _HomeScreenState extends State<HomeScreen> {
                   builder: (_, st, _) => ValueListenableBuilder<double>(
                     valueListenable: voice.audioEnergy,
                     builder: (_, energy, _) => NoryxHoloEntity(
-                      size: 210,
+                      size: 224,
                       state: st,
                       audioEnergy: energy,
                     ),
                   ),
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               ValueListenableBuilder<String>(
                 valueListenable: voice.statusText,
                 builder: (_, txt, _) => Text(
                   txt,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Color(0xFFFFD88A), fontSize: 12, fontWeight: FontWeight.w600),
+                  style: const TextStyle(color: Color(0xFFF6D97C), fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 16),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -137,8 +168,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     valueListenable: voice.isArmed,
                     builder: (_, armed, _) => FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor: armed ? Colors.redAccent : const Color(0xFFF5B84B),
-                        foregroundColor: Colors.black,
+                        backgroundColor: armed ? NoryxTheme.danger : NoryxTheme.solarGold,
+                        foregroundColor: armed ? Colors.white : NoryxTheme.ink,
                       ),
                       onPressed: _toggleHeyNoryx,
                       icon: Icon(armed ? Icons.stop_circle_outlined : Icons.mic, size: 18),
@@ -146,26 +177,57 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                   OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white24),
+                    ),
                     onPressed: () => Navigator.of(context).push(
                       MaterialPageRoute(builder: (_) => const SecurityScreen()),
                     ),
                     icon: const Icon(Icons.record_voice_over_outlined, size: 18),
                     label: const Text('Enroll Voice'),
                   ),
-                  FilledButton.tonalIcon(
-                    onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PermissionsScreen())),
-                    icon: const Icon(Icons.shield_outlined, size: 18),
-                    label: const Text('Permissions'),
-                  ),
-                  FilledButton.tonalIcon(
-                    onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
-                    icon: const Icon(Icons.download_outlined, size: 18),
-                    label: const Text('Models'),
-                  ),
                 ],
               ),
             ],
           ),
+        ),
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                backgroundColor: NoryxTheme.surface,
+                foregroundColor: NoryxTheme.ink,
+                side: const BorderSide(color: NoryxTheme.hairline),
+              ),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SavedContactsScreen())),
+              icon: const Icon(Icons.contacts_outlined, size: 17),
+              label: const Text('Quick Contacts'),
+            ),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                backgroundColor: NoryxTheme.surface,
+                foregroundColor: NoryxTheme.ink,
+                side: const BorderSide(color: NoryxTheme.hairline),
+              ),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PermissionsScreen())),
+              icon: const Icon(Icons.shield_outlined, size: 17),
+              label: const Text('Permissions'),
+            ),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                backgroundColor: NoryxTheme.surface,
+                foregroundColor: NoryxTheme.ink,
+                side: const BorderSide(color: NoryxTheme.hairline),
+              ),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
+              icon: const Icon(Icons.download_outlined, size: 17),
+              label: const Text('Models'),
+            ),
+          ],
         ),
         const SizedBox(height: 24),
         const Text('DEVICE TELEMETRY', style: TextStyle(fontSize: 11, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.5)),
@@ -194,11 +256,20 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.label, required this.color});
+  const _StatusPill({required this.label, required this.color, required this.bgColor});
   final String label;
   final Color color;
+  final Color bgColor;
   @override
-  Widget build(BuildContext context) => Container(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6), decoration: BoxDecoration(color: color.withValues(alpha: .10), borderRadius: BorderRadius.circular(20), border: Border.all(color: color.withValues(alpha: .28))), child: Text(label, style: TextStyle(color: color, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: .8)));
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: bgColor,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: NoryxTheme.hairline),
+        ),
+        child: Text(label, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: .6)),
+      );
 }
 
 class _MetricCard extends StatelessWidget {

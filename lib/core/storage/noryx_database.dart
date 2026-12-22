@@ -1,17 +1,55 @@
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+class SavedContact {
+  const SavedContact({
+    required this.id,
+    required this.name,
+    required this.aliases,
+    required this.phoneNumber,
+    required this.directCallAllowed,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final int id;
+  final String name;
+  final String aliases;
+  final String phoneNumber;
+  final bool directCallAllowed;
+  final int createdAt;
+  final int updatedAt;
+
+  List<String> get aliasList => aliases
+      .split(',')
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList(growable: false);
+
+  factory SavedContact.fromRow(Map<String, Object?> row) => SavedContact(
+        id: (row['id'] as num).toInt(),
+        name: '${row['name'] ?? ''}',
+        aliases: '${row['aliases'] ?? ''}',
+        phoneNumber: '${row['phone_number'] ?? ''}',
+        directCallAllowed: ((row['direct_call_allowed'] as num?)?.toInt() ?? 1) == 1,
+        createdAt: (row['created_at'] as num?)?.toInt() ?? 0,
+        updatedAt: (row['updated_at'] as num?)?.toInt() ?? 0,
+      );
+}
+
 class NoryxDatabase {
   NoryxDatabase._();
   static final instance = NoryxDatabase._();
   Database? _db;
+
+  bool get isOpen => _db != null;
 
   Future<Database> get database async {
     if (_db != null) return _db!;
     final root = await getDatabasesPath();
     _db = await openDatabase(
       p.join(root, 'noryx_local.db'),
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute("""
           CREATE TABLE notes (
@@ -38,6 +76,7 @@ class NoryxDatabase {
           )
         """);
         await _createV2Tables(db);
+        await _createV3Tables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -48,6 +87,11 @@ class NoryxDatabase {
             await txn.execute('ALTER TABLE reminders ADD COLUMN completed INTEGER NOT NULL DEFAULT 0');
             await txn.execute('ALTER TABLE reminders ADD COLUMN schedule_revision INTEGER NOT NULL DEFAULT 1');
             await _createV2Tables(txn);
+          });
+        }
+        if (oldVersion < 3) {
+          await db.transaction((txn) async {
+            await _createV3Tables(txn);
           });
         }
       },
@@ -85,6 +129,20 @@ class NoryxDatabase {
     } catch (_) {
       // Fallback searchNotes() uses parameterized LIKE queries.
     }
+  }
+
+  static Future<void> _createV3Tables(DatabaseExecutor db) async {
+    await db.execute("""
+      CREATE TABLE IF NOT EXISTS saved_contacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        aliases TEXT NOT NULL DEFAULT '',
+        phone_number TEXT NOT NULL,
+        direct_call_allowed INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    """);
   }
 
   Future<List<Map<String, Object?>>> searchNotes(String query) async {
@@ -228,5 +286,85 @@ class NoryxDatabase {
   Future<void> clearAllMemories() async {
     final db = await database;
     await db.delete('memories');
+  }
+
+  // ---- In-App Quick Contacts (personal saved list with aliases) ----
+
+  static String normalizePhoneNumber(String raw) {
+    final trimmed = raw.trim();
+    final digits = trimmed.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.length < 6 || digits.length > 15) {
+      throw ArgumentError('Phone number must contain between 6 and 15 digits.');
+    }
+    return trimmed.startsWith('+') ? '+$digits' : digits;
+  }
+
+  Future<List<SavedContact>> listSavedContacts() async {
+    final db = await database;
+    final rows = await db.query('saved_contacts', orderBy: 'name COLLATE NOCASE ASC');
+    return rows.map(SavedContact.fromRow).toList(growable: false);
+  }
+
+  Future<int> saveSavedContact({
+    int? id,
+    required String name,
+    String aliases = '',
+    required String phoneNumber,
+    bool directCallAllowed = true,
+  }) async {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty || cleanName.length > 80) {
+      throw ArgumentError('Contact name must contain 1 to 80 characters.');
+    }
+    final cleanNumber = normalizePhoneNumber(phoneNumber);
+    final cleanAliases = aliases
+        .split(',')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .join(', ');
+    final db = await database;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final record = <String, Object?>{
+      'name': cleanName,
+      'aliases': cleanAliases,
+      'phone_number': cleanNumber,
+      'direct_call_allowed': directCallAllowed ? 1 : 0,
+      'updated_at': now,
+    };
+    if (id == null) {
+      record['created_at'] = now;
+      return db.insert('saved_contacts', record);
+    }
+    await db.update('saved_contacts', record, where: 'id = ?', whereArgs: [id]);
+    return id;
+  }
+
+  Future<void> deleteSavedContact(int id) async {
+    final db = await database;
+    await db.delete('saved_contacts', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// Resolves a voice/chat query against user-saved in-app contacts FIRST.
+  /// Exact name or alias match beats partial substring match so saying
+  /// "call mummy" returns only the saved Mummy entry without rummaging
+  /// through phone ContactsContract.
+  Future<List<SavedContact>> findSavedContacts(String query) async {
+    final needle = query.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    if (needle.isEmpty) return const [];
+    final all = await listSavedContacts();
+    final exact = <SavedContact>[];
+    final partial = <SavedContact>[];
+    for (final c in all) {
+      final names = [c.name, ...c.aliasList]
+          .map((s) => s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' '))
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (names.any((n) => n == needle)) {
+        exact.add(c);
+      } else if (names.any((n) => n.startsWith(needle) || n.contains(needle) || needle.contains(n))) {
+        partial.add(c);
+      }
+    }
+    return exact.isNotEmpty ? exact : partial;
   }
 }

@@ -9,15 +9,24 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.app.SearchManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.WindowManager
+import java.util.Locale
+import java.util.UUID
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -59,11 +68,15 @@ class MainActivity : FlutterFragmentActivity() {
     private val ttsExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NORYX-TtsPlayback").apply { isDaemon = true }
     }
+    @Volatile private var offlineTts: TextToSpeech? = null
+    @Volatile private var offlineTtsReady = false
+    private val offlineTtsLock = Any()
+    private val pendingTtsDone = mutableMapOf<String, () -> Unit>()
 
     private val allowedLaunchPackages = setOf(
         "com.whatsapp", "com.google.android.youtube", "com.android.chrome", "com.google.android.gm",
         "com.google.android.apps.maps", "com.google.android.apps.photos", "com.google.android.dialer",
-        "com.google.android.apps.messaging"
+        "com.google.android.apps.messaging", "com.vibeflow.music_player"
     )
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -104,8 +117,20 @@ class MainActivity : FlutterFragmentActivity() {
                     "playPcm" -> playPcm(call, result)
                     "stopPcm" -> {
                         pcmPlayback.close()
+                        runCatching { offlineTts?.stop() }
                         result.success(null)
                     }
+                    "speakOfflineSystemTts" -> speakOfflineSystemTts(call, result)
+                    "stopOfflineSystemTts" -> {
+                        runCatching { offlineTts?.stop() }
+                        result.success(null)
+                    }
+                    "hasCallPhonePermission" -> result.success(
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                    )
+                    "placeDirectCall" -> placeDirectCall(call, result)
+                    "setTorch" -> setTorch(call, result)
+                    "playMusic" -> playMusic(call, result)
                     "triggerWakeOverlay" -> {
                         val label = call.argument<String>("label") ?: "Hey NORYX"
                         triggerWakeOverlay(label)
@@ -222,7 +247,7 @@ class MainActivity : FlutterFragmentActivity() {
         val allowlist = setOf(
             "com.whatsapp", "com.google.android.youtube", "com.android.chrome", "com.google.android.gm",
             "com.google.android.apps.maps", "com.google.android.apps.photos", "com.google.android.dialer",
-            "com.google.android.apps.messaging"
+            "com.google.android.apps.messaging", "com.vibeflow.music_player"
         )
         if (packageName !in allowlist) throw SecurityException("App is not in the NORYX launch allowlist")
         val intent = packageManager.getLaunchIntentForPackage(packageName)
@@ -267,11 +292,66 @@ class MainActivity : FlutterFragmentActivity() {
         result.success(results)
     }
 
+    private fun playMusic(call: MethodCall, result: MethodChannel.Result) {
+        val query = call.argument<String>("query")?.trim().orEmpty()
+        val pkg = call.argument<String>("packageName")?.trim().orEmpty().ifEmpty { "com.vibeflow.music_player" }
+        if (pkg != "com.vibeflow.music_player") {
+            throw SecurityException("Music playback is restricted to SpinWave (com.vibeflow.music_player)")
+        }
+        val mediaIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            setPackage(pkg)
+            putExtra(SearchManager.QUERY, query)
+            putExtra("query", query)
+            putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/audio")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        if (query.isNotEmpty() && mediaIntent.resolveActivity(packageManager) != null) {
+            startActivity(mediaIntent)
+            result.success("intent_sent")
+            return
+        }
+        val launch = packageManager.getLaunchIntentForPackage(pkg)
+            ?: throw IllegalStateException("SpinWave (com.vibeflow.music_player) is not installed on this phone")
+        if (query.isNotEmpty()) {
+            launch.putExtra(SearchManager.QUERY, query)
+            launch.putExtra("noryx_play_query", query)
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        startActivity(launch)
+        result.success("launched_only")
+    }
+
     private fun openDialer(call: MethodCall, result: MethodChannel.Result) {
         val number = call.argument<String>("number")?.trim().orEmpty()
         if (!Regex("^\\+?[0-9]{6,15}$").matches(number)) throw IllegalArgumentException("Invalid telephone number")
-        startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")))
+        startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         result.success(null)
+    }
+
+    private fun placeDirectCall(call: MethodCall, result: MethodChannel.Result) {
+        val number = call.argument<String>("number")?.trim().orEmpty()
+        if (!Regex("^\\+?[0-9]{6,15}$").matches(number)) throw IllegalArgumentException("Invalid telephone number")
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Grant Direct Phone Calls permission in NORYX Quick Contacts or Permissions first")
+        }
+        val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+        result.success(null)
+    }
+
+    private fun setTorch(call: MethodCall, result: MethodChannel.Result) {
+        val enabled = call.argument<Boolean>("enabled") == true
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Grant Camera permission (used only for flashlight torch) in Permissions first")
+        }
+        val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
+            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } ?: throw IllegalStateException("No flashlight available on this device")
+        cameraManager.setTorchMode(cameraId, enabled)
+        result.success(enabled)
     }
 
     private fun openSettings(call: MethodCall, result: MethodChannel.Result) {
@@ -342,6 +422,13 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onDestroy() {
         pcmPlayback.close()
         ttsExecutor.shutdownNow()
+        synchronized(offlineTtsLock) {
+            runCatching { offlineTts?.stop() }
+            runCatching { offlineTts?.shutdown() }
+            offlineTts = null
+            offlineTtsReady = false
+            pendingTtsDone.clear()
+        }
         // Engine detachment normally invokes EventChannel.onCancel. This explicit
         // stop also covers Activity destruction before the stream cancellation.
         VoiceCaptureService.requestStopForConsumerDetached(this)
@@ -368,6 +455,100 @@ class MainActivity : FlutterFragmentActivity() {
                 runOnUiThread { result.success(null) }
             } catch (e: Exception) {
                 runOnUiThread { result.error("TTS_PLAY_FAILED", e.message ?: e.javaClass.simpleName, null) }
+            }
+        }
+    }
+
+    /**
+     * Strictly offline fallback using installed on-device Android TTS voices ONLY.
+     * Rejects network-required voices so NORYX never sends speech text to a cloud TTS service.
+     */
+    private fun speakOfflineSystemTts(call: MethodCall, result: MethodChannel.Result) {
+        val text = call.argument<String>("text")?.trim().orEmpty()
+        val langTag = call.argument<String>("langTag")?.trim().orEmpty()
+        val rate = (call.argument<Number>("speed")?.toFloat() ?: 1.0f).coerceIn(0.6f, 1.8f)
+        if (text.isEmpty()) return result.success(false)
+        ensureOfflineTts { ready ->
+            if (!ready) {
+                runOnUiThread { result.success(false) }
+                return@ensureOfflineTts
+            }
+            val tts = offlineTts ?: return@ensureOfflineTts runOnUiThread { result.success(false) }
+            val desired = when {
+                langTag.isNotEmpty() -> Locale.forLanguageTag(langTag)
+                text.any { it in '\u0900'..'\u097F' } -> Locale.forLanguageTag("hi-IN")
+                else -> Locale.forLanguageTag("en-IN")
+            }
+            val voices = runCatching { tts.voices }.getOrNull().orEmpty()
+            val offlineVoice = voices.firstOrNull { !it.isNetworkConnectionRequired && it.locale.language == desired.language && it.locale.country == desired.country }
+                ?: voices.firstOrNull { !it.isNetworkConnectionRequired && it.locale.language == desired.language }
+                ?: voices.firstOrNull { !it.isNetworkConnectionRequired && it.locale.language == "en" }
+            if (offlineVoice == null) {
+                runOnUiThread { result.success(false) }
+                return@ensureOfflineTts
+            }
+            runCatching { tts.voice = offlineVoice }
+            runCatching { tts.setSpeechRate(rate) }
+            val id = "noryx-${UUID.randomUUID()}"
+            var replied = false
+            synchronized(offlineTtsLock) {
+                pendingTtsDone[id] = {
+                    if (!replied) {
+                        replied = true
+                        runOnUiThread { result.success(true) }
+                    }
+                }
+            }
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id)
+            }
+            val code = tts.speak(text.take(400), TextToSpeech.QUEUE_FLUSH, params, id)
+            if (code != TextToSpeech.SUCCESS) {
+                synchronized(offlineTtsLock) { pendingTtsDone.remove(id) }
+                if (!replied) {
+                    replied = true
+                    runOnUiThread { result.success(false) }
+                }
+            }
+        }
+    }
+
+    private fun ensureOfflineTts(onReady: (Boolean) -> Unit) {
+        synchronized(offlineTtsLock) {
+            if (offlineTtsReady && offlineTts != null) {
+                onReady(true)
+                return
+            }
+        }
+        runOnUiThread {
+            var instance: TextToSpeech? = null
+            instance = TextToSpeech(this) { status ->
+                val ok = status == TextToSpeech.SUCCESS
+                synchronized(offlineTtsLock) {
+                    if (ok) {
+                        offlineTts = instance
+                        offlineTtsReady = true
+                        instance?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {}
+                            override fun onDone(utteranceId: String?) {
+                                val cb = synchronized(offlineTtsLock) { utteranceId?.let { pendingTtsDone.remove(it) } }
+                                cb?.invoke()
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                val cb = synchronized(offlineTtsLock) { utteranceId?.let { pendingTtsDone.remove(it) } }
+                                cb?.invoke()
+                            }
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                val cb = synchronized(offlineTtsLock) { utteranceId?.let { pendingTtsDone.remove(it) } }
+                                cb?.invoke()
+                            }
+                        })
+                    } else {
+                        runCatching { instance?.shutdown() }
+                    }
+                }
+                onReady(ok)
             }
         }
     }

@@ -274,7 +274,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Privacy: saving a key does not send it. Validation sends the key only after a separate confirmation. '
             'Task generation sends only the exact text displayed in its per-request consent dialog. '
             'Disabling Gemini blocks subsequent validation and generation requests.',
-            style: TextStyle(fontSize: 12, color: Colors.white60, height: 1.4),
+            style: TextStyle(fontSize: 12, color: Color(0xFF525049), height: 1.4),
           ),
         ],
       ),

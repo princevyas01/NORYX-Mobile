@@ -70,7 +70,7 @@ class _NoryxAppState extends State<NoryxApp> {
       navigatorKey: noryxNavigatorKey,
       title: 'NORYX',
       debugShowCheckedModeBanner: false,
-      theme: NoryxTheme.dark,
+      theme: NoryxTheme.light,
       navigatorObservers: [noryxRouteObserver],
       home: _initializing
           ? const _StartupScreen()
@@ -179,18 +179,83 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    const items = [
+      (icon: Icons.hub_outlined, active: Icons.hub_rounded, label: 'Home'),
+      (icon: Icons.graphic_eq_outlined, active: Icons.graphic_eq, label: 'Assistant'),
+      (icon: Icons.sticky_note_2_outlined, active: Icons.sticky_note_2, label: 'Notes'),
+      (icon: Icons.grid_view_outlined, active: Icons.grid_view_rounded, label: 'More'),
+      (icon: Icons.monitor_heart_outlined, active: Icons.monitor_heart, label: 'Status'),
+    ];
     return Scaffold(
-      body: SafeArea(child: IndexedStack(index: _index, children: _pages)),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: (value) => setState(() => _index = value),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.hub_outlined), selectedIcon: Icon(Icons.hub), label: 'Home'),
-          NavigationDestination(icon: Icon(Icons.graphic_eq), label: 'Assistant'),
-          NavigationDestination(icon: Icon(Icons.sticky_note_2_outlined), label: 'Notes'),
-          NavigationDestination(icon: Icon(Icons.grid_view_rounded), label: 'More'),
-          NavigationDestination(icon: Icon(Icons.monitor_heart_outlined), label: 'Diagnostics'),
-        ],
+      extendBody: true,
+      body: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 78),
+          child: IndexedStack(index: _index, children: _pages),
+        ),
+      ),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: Container(
+            height: 62,
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.94),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: NoryxTheme.hairline),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.08),
+                  blurRadius: 22,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: List.generate(items.length, (i) {
+                final item = items[i];
+                final selected = i == _index;
+                return Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _index = i),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: selected ? NoryxTheme.solarSoft : Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            selected ? item.active : item.icon,
+                            size: 20,
+                            color: selected ? NoryxTheme.ink : NoryxTheme.inkTertiary,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            item.label,
+                            maxLines: 1,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                              color: selected ? NoryxTheme.ink : NoryxTheme.inkTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ),
+          ),
+        ),
       ),
     );
   }

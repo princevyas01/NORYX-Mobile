@@ -9,6 +9,7 @@ import '../../core/services/android_bridge.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/services/owner_voice_service.dart';
 import '../../core/services/voice_service.dart';
+import '../../core/theme/noryx_theme.dart';
 import '../holo/noryx_holo_controller.dart';
 import '../holo/noryx_holo_entity.dart';
 import '../models/models_screen.dart';
@@ -297,19 +298,28 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
             const Text(
               'OWNER VOICE ENROLLMENT (M011)',
               style: TextStyle(
-                color: Color(0xFFF5B84B),
+                color: NoryxTheme.goldInk,
                 fontWeight: FontWeight.w800,
                 letterSpacing: 1.0,
               ),
             ),
             const SizedBox(height: 8),
             Center(
-              child: ValueListenableBuilder<double>(
-                valueListenable: NoryxVoiceAssistantService.instance.audioEnergy,
-                builder: (_, energy, _) => NoryxHoloEntity(
-                  size: 136,
-                  state: _enrollHoloState,
-                  audioEnergy: energy,
+              child: Container(
+                width: 156,
+                height: 156,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0A0A0C),
+                  borderRadius: BorderRadius.circular(24),
+                ),
+                alignment: Alignment.center,
+                child: ValueListenableBuilder<double>(
+                  valueListenable: NoryxVoiceAssistantService.instance.audioEnergy,
+                  builder: (_, energy, _) => NoryxHoloEntity(
+                    size: 136,
+                    state: _enrollHoloState,
+                    audioEnergy: energy,
+                  ),
                 ),
               ),
             ),
@@ -339,13 +349,13 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF141820),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFF5B84B).withValues(alpha: 0.3)),
+                  color: NoryxTheme.solarSoft,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFE6C25A)),
                 ),
                 child: Text(
                   'Prompt ${promptIndex + 1}/${OwnerVoiceService.requiredSamples}:\n“${kOwnerEnrollmentPrompts[promptIndex]}”',
-                  style: const TextStyle(fontSize: 12, color: Color(0xFFFFD88A), height: 1.35),
+                  style: const TextStyle(fontSize: 12, color: NoryxTheme.ink, height: 1.35),
                 ),
               ),
               const SizedBox(height: 8),
@@ -390,7 +400,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
               const SizedBox(height: 8),
               Row(
                 children: [
-                  const Text('Match threshold', style: TextStyle(fontSize: 11, color: Colors.white70)),
+                  const Text('Match threshold', style: TextStyle(fontSize: 11, color: NoryxTheme.inkSecondary)),
                   Expanded(
                     child: Slider(
                       value: _ownerThreshold,
@@ -410,7 +420,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
             ],
             const Text(
               'Personalization only: speaker matching never replaces Android BiometricPrompt or call confirmation. Raw audio is discarded immediately after computing the embedding.',
-              style: TextStyle(fontSize: 11, color: Colors.white60, height: 1.35),
+              style: TextStyle(fontSize: 11, color: NoryxTheme.inkTertiary, height: 1.35),
             ),
           ],
         ),
@@ -431,7 +441,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
               const SizedBox(height: 8),
               const Text(
                 'Android 16 reserves always-off hardware DSP hotword ("Hey Siri" / "Hey Google") for privileged pre-installed system apps. NORYX uses the closest non-root approach: a lightweight foreground wake listener (~5.2 MiB Zipformer2 "Hey NORYX") that stays armed while locked and launches the golden particle entity over the lock screen.',
-                style: TextStyle(fontSize: 12, height: 1.4, color: Colors.white70),
+                style: TextStyle(fontSize: 12, height: 1.4, color: NoryxTheme.inkSecondary),
               ),
               const SizedBox(height: 10),
               Wrap(
@@ -497,7 +507,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                   subtitle: Text(state),
                   trailing: Icon(
                     ready ? Icons.verified_outlined : Icons.lock_outline,
-                    color: ready ? Colors.lightGreenAccent : null,
+                    color: ready ? NoryxTheme.success : null,
                   ),
                 ),
               );
@@ -532,7 +542,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                 const SizedBox(height: 8),
                 const Text(
                   'This is a diagnostic stage only. It starts the microphone only after an explicit tap and required permissions. After a wake hit, capture stops. The command is not recorded, speaker identity is not checked, and no phone action is executed.',
-                  style: TextStyle(fontSize: 12, color: Colors.white70, height: 1.4),
+                  style: TextStyle(fontSize: 12, color: NoryxTheme.inkSecondary, height: 1.4),
                 ),
               ]),
             ),
@@ -551,7 +561,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
               ),
               trailing: Icon(
                 _ownerEnrolled ? Icons.verified_user_outlined : Icons.lock_outline,
-                color: _ownerEnrolled ? Colors.lightGreenAccent : null,
+                color: _ownerEnrolled ? NoryxTheme.success : null,
               ),
             ),
           ),
