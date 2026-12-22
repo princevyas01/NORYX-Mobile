@@ -7,26 +7,23 @@ Do not restart the project or repeat completed work.
 CURRENT CHECKPOINT:
 - Canonical workspace: E:\noryx\NORYX_WORK\canonical
 - Branch: integration/m0102-m017-completion
-- Latest code commit: d99bb8c
+- Latest code commit: ee48a1b (v7)
 - Delivery folder: E:\noryx\NORYX_FINAL\
 - Latest artifacts:
-  - artifacts/app-release.apk (v5, SHA-256 CDFAB9F14A551FB46B596DCC1710D1CEA28A5AF85A7834DC22578BFEBEB7DD72)
-  - artifacts/app-diagnostic-no-accessibility.apk (v5, INSTALLED on RMX3853, SHA-256 46F5F9CDD956AF2F7B176A0969EE384BB365D6F430F8049B9772963F688FEF14)
-
-FIRST:
-1. Read .agent/STATE.md, .agent/TASK_TRACKER.md, and E:\noryx\NORYX_FINAL\reports\DEVICE_TEST_REPORT.md.
-2. Check git status and git log --oneline -5.
-3. Check adb devices -l if RMX3853 is connected.
+  - artifacts/app-release.apk (v7, SHA-256 5D44D67C90BE632D170AA94AF0AE009AA26F17C98F2EC561C32795412A109DD8)
+  - artifacts/app-diagnostic-no-accessibility.apk (v7, SHA-256 0B4EFAF2BA5D6449D3F379CE1BBF308D0DFE8F7C9C67339047667AEC95F9E760)
 
 VERIFIED STATUS:
-- Exact j2.0 golden particle entity ported (lib/features/holo/) and verified live on RMX3853 (v5_home.png, v5_overlay.png).
-- Lock-screen wake path wired (USE_FULL_SCREEN_INTENT + setShowWhenLocked + setTurnScreenOn + EventChannel).
-- M011 owner voice enrollment wired (NoryxSpeakerBridge.kt AES-256-GCM + OwnerVoiceService + SecurityScreen card).
-- KWS SIGABRT crash root-caused and fixed: switched from crashing `-mobile` GigaSpeech KWS encoder (7d5a25fb...) to standard dynamic-shape INT8 archive (f170013b...) + hash blocklist + stopOnWake: false. Verified live on RMX3853 (cold start 551 ms, 0 crashes, live ARMED state with ongoing `N` notification).
+- flutter analyze --no-fatal-infos: 0 errors, 0 warnings (22 info lints).
+- flutter test: 176/176 passed.
+- sherpa-onnx 2.0.4 Piper & Kokoro TTS verified empirically with bundled assets/tts/lexicon-en-us.txt + 20 custom words (plus strictly-offline Android TTS fallback).
+- Quick Contacts (SQLite v3 saved_contacts) + optional CALL_PHONE direct call after verbal Yes/No confirmation wired.
+- SpinWave (com.vibeflow.music_player from C:\music) external playback intent routing added.
+- luma_next Studio Paper / Warm Rice white theme applied across all screens + frosted pill dock.
+- NoryxHoloEntity upgraded to 384x384 + native-DPI vector starlight pass.
+- Note: RMX3853 was disconnected during v7 packaging; v5 (d99bb8c) was the last live-verified build on device.
 
 EXACT NEXT ACTIONS:
-1. Run full end-to-end voice turn test on RMX3853 once user downloads WeSpeaker CAM++, Whisper Tiny/Base (int8), and Piper TTS and enrolls 5 voice samples.
-2. Wire OfflineTtsKokoroModelConfig for Kokoro TTS and optional Silero VAD ONNX framing inside NoryxVoiceAssistantService.
-3. Verify full app-release.apk installation while user allows ColorOS InstallGuideActivity prompt.
-4. Measure sustained RAM/battery/thermal profile while armed with screen off.
-5. Keep speaker matching strictly personalization-only (mayAuthorizeAction == false) and calls strictly ACTION_DIAL + explicit confirmation.
+1. When RMX3853 is reconnected via USB, install v7 via `adb install -r` (never uninstall/wipe user data) and capture live screenshots of the white theme, sharp 384px particle entity, Quick Contacts, and Assistant mic/speaker bar.
+2. Test live TTS output (Kokoro/Piper or offline device voice), verbal "Call Mummy" -> "Yes" direct call, and SpinWave launch.
+3. If the user approves editing C:\music (SpinWave), add a MEDIA_PLAY_FROM_SEARCH intent receiver in SpinWave's AndroidManifest.xml + MainActivity.kt + AudioPlayerHandler so specific songs auto-start on arrival.
