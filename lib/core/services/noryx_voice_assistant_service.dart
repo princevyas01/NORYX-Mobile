@@ -189,7 +189,7 @@ Future<void> _whisperWorkerMain(Map<String, Object?> args) async {
           ),
           tokens: args['tokens']! as String,
           modelType: 'whisper',
-          numThreads: 2,
+          numThreads: 4,
           provider: 'cpu',
         ),
       ),
@@ -485,8 +485,12 @@ class NoryxVoiceAssistantService {
     }
   }
 
-  /// Releases the warm Whisper isolate immediately (called on memory pressure / background).
-  Future<void> releaseIdleModels() => _whisper.unload();
+  /// Releases warm Whisper, TTS, and Speaker isolates immediately.
+  Future<void> releaseIdleModels() async {
+    await _whisper.unload();
+    await _tts.releaseIdleModels();
+    await _ownerVoice.releaseIdleModels();
+  }
 
   Future<bool> _ensureMicAndNotificationPermissions() async {
     var mic = await Permission.microphone.status;
@@ -810,13 +814,13 @@ class NoryxVoiceAssistantService {
     final enrolled = await _ownerVoice.hasEnrolledProfile();
     if (requireOwnerVoice && enrolled) {
       holoState.value = AssistantHoloState.verifyingOwner;
-      statusText.value = 'Verifying owner voice…';
+      statusText.value = 'Verifying your voice…';
       final check = await _ownerVoice.verifyAudio(audio16k);
       if (!check.accepted) {
         holoState.value = AssistantHoloState.error;
         final msg = check.score <= 0
             ? check.reason
-            : 'Owner voice not recognized (${check.score.toStringAsFixed(2)}).';
+            : 'I didn’t recognize your voice (${check.score.toStringAsFixed(2)}).';
         statusText.value = msg;
         lastReply.value = msg;
         if (speakReply) await _speakGuarded(msg);
@@ -840,7 +844,7 @@ class NoryxVoiceAssistantService {
     final trimmed = _trimCommandAudio(audio16k);
     if (trimmed.length < _sampleRate ~/ 4) {
       holoState.value = AssistantHoloState.error;
-      const msg = 'I did not hear any speech. Try speaking a bit louder.';
+      const msg = 'I didn’t hear anything. Try speaking a bit louder.';
       statusText.value = msg;
       lastReply.value = msg;
       if (speakReply) await _speakGuarded(msg);
@@ -857,7 +861,7 @@ class NoryxVoiceAssistantService {
     lastTranscript.value = rawTranscript.trim();
     if (transcript.isEmpty) {
       holoState.value = AssistantHoloState.error;
-      const msg = 'I did not catch that.';
+      const msg = 'Sorry, I didn’t catch that.';
       statusText.value = msg;
       lastReply.value = msg;
       if (speakReply) await _speakGuarded(msg);
@@ -900,7 +904,11 @@ class NoryxVoiceAssistantService {
         if (LocalLlmService.instance.activePath != selectedLlm) {
           await LocalLlmService.instance.load(selectedLlm);
         }
-        reply = await LocalLlmService.instance.generate(transcript);
+        reply = await LocalLlmService.instance.generate(
+          transcript,
+          maxTokensOverride: 96,
+          conciseVoiceMode: true,
+        );
       }
     }
 
@@ -970,6 +978,8 @@ class NoryxVoiceAssistantService {
     }
     await _tts.stop();
     await _whisper.unload();
+    await _tts.releaseIdleModels();
+    await _ownerVoice.releaseIdleModels();
     await _audioSub?.cancel();
     _audioSub = null;
     await _kwsSub?.cancel();

@@ -593,7 +593,7 @@ void main() {
       ).validated();
       expect(config.contextSize, 2048);
       expect(config.threadCount, 0);
-      expect(config.maxTokens, 384);
+      expect(config.maxTokens, 128);
       expect(config.gpuMode, GpuMode.cpuOnly);
     });
 

@@ -50,7 +50,7 @@ void main() {
 
     final config = await prefs.read();
     expect(config.contextSize, 2048);
-    expect(config.maxTokens, 384);
+    expect(config.maxTokens, 128);
     expect(prefs.lastStorageWarning, contains('bad base-64'));
     expect(fake.deletedKeys, contains('local_runtime_context_size'));
 

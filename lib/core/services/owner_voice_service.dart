@@ -61,6 +61,164 @@ class OwnerEnrollmentResult {
 ///
 /// Raw PCM audio is discarded in memory immediately after computing the
 /// L2-normalized embedding — no recordings are ever written to disk.
+/// Reusable isolate holding the speaker embedding extractor (60s idle unload)
+/// so owner verification responds in ~200 ms instead of cold-loading ONNX every turn.
+class _WarmSpeakerWorker {
+  Isolate? _isolate;
+  SendPort? _commands;
+  ReceivePort? _events;
+  StreamSubscription<Object?>? _eventSub;
+  Completer<void>? _ready;
+  Completer<Float32List>? _pending;
+  String? _loadedPath;
+  Timer? _idleTimer;
+  static const Duration _idleUnloadAfter = Duration(seconds: 60);
+
+  bool get isLoaded => _isolate != null && _commands != null;
+
+  Future<Float32List> extract({
+    required String modelPath,
+    required Float32List samples,
+  }) async {
+    _idleTimer?.cancel();
+    if (_loadedPath != modelPath || !isLoaded) {
+      await unload();
+      await _spawn(modelPath);
+    }
+    final cmd = _commands;
+    if (cmd == null) throw StateError('Speaker worker failed to start.');
+    final completer = Completer<Float32List>();
+    _pending = completer;
+    cmd.send({'type': 'extract', 'samples': samples});
+    try {
+      return await completer.future.timeout(const Duration(seconds: 15));
+    } finally {
+      _pending = null;
+      _idleTimer?.cancel();
+      _idleTimer = Timer(_idleUnloadAfter, () {
+        unawaited(unload());
+      });
+    }
+  }
+
+  Future<void> _spawn(String modelPath) async {
+    final events = ReceivePort();
+    _events = events;
+    _ready = Completer<void>();
+    _eventSub = events.listen((msg) {
+      if (msg == null) {
+        if (!(_ready?.isCompleted ?? true)) {
+          _ready!.completeError(StateError('Speaker isolate exited unexpectedly.'));
+        }
+        if (!(_pending?.isCompleted ?? true)) {
+          _pending!.completeError(StateError('Speaker isolate exited during extraction.'));
+        }
+        return;
+      }
+      if (msg is List && msg.length >= 2) {
+        final err = StateError('Speaker isolate error: ${msg.join(' ')}');
+        if (!(_ready?.isCompleted ?? true)) {
+          _ready!.completeError(err);
+        } else if (!(_pending?.isCompleted ?? true)) {
+          _pending!.completeError(err);
+        }
+        return;
+      }
+      if (msg is! Map) return;
+      switch (msg['type']) {
+        case 'ready':
+          _commands = msg['commandPort'] as SendPort?;
+          _loadedPath = modelPath;
+          if (!(_ready?.isCompleted ?? true)) _ready!.complete();
+          break;
+        case 'embedding':
+          if (!(_pending?.isCompleted ?? true)) {
+            _pending!.complete(msg['vector'] as Float32List);
+          }
+          break;
+        case 'error':
+          final err = StateError('${msg['message'] ?? 'Speaker error'}');
+          if (!(_ready?.isCompleted ?? true)) {
+            _ready!.completeError(err);
+          } else if (!(_pending?.isCompleted ?? true)) {
+            _pending!.completeError(err);
+          }
+          break;
+      }
+    });
+    _isolate = await Isolate.spawn<Map<String, Object?>>(
+      _speakerWorkerMain,
+      {'events': events.sendPort, 'modelPath': modelPath},
+      onError: events.sendPort,
+      onExit: events.sendPort,
+      debugName: 'NORYX-Speaker',
+    );
+    await _ready!.future.timeout(const Duration(seconds: 20));
+  }
+
+  Future<void> unload() async {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    final cmd = _commands;
+    _commands = null;
+    _loadedPath = null;
+    if (cmd != null) {
+      try { cmd.send('stop'); } catch (_) {}
+    }
+    final iso = _isolate;
+    _isolate = null;
+    if (iso != null) iso.kill(priority: Isolate.immediate);
+    await _eventSub?.cancel();
+    _eventSub = null;
+    _events?.close();
+    _events = null;
+    if (!(_pending?.isCompleted ?? true)) {
+      _pending!.completeError(StateError('Speaker worker unloaded.'));
+    }
+    _pending = null;
+    _ready = null;
+  }
+}
+
+Future<void> _speakerWorkerMain(Map<String, Object?> args) async {
+  final events = args['events'] as SendPort;
+  final commands = ReceivePort();
+  sherpa.SpeakerEmbeddingExtractor? extractor;
+  try {
+    await sherpa.initBindingsAsync();
+    extractor = sherpa.SpeakerEmbeddingExtractor(
+      config: sherpa.SpeakerEmbeddingExtractorConfig(
+        model: args['modelPath']! as String,
+        numThreads: 4,
+        debug: false,
+        provider: 'cpu',
+      ),
+    );
+    events.send({'type': 'ready', 'commandPort': commands.sendPort});
+    await for (final msg in commands) {
+      if (msg == 'stop') break;
+      if (msg is! Map || msg['type'] != 'extract') continue;
+      final samples = msg['samples'] as Float32List;
+      final stream = extractor.createStream();
+      try {
+        stream.acceptWaveform(samples: samples, sampleRate: OwnerVoiceService.sampleRate);
+        stream.inputFinished();
+        final vec = extractor.isReady(stream) ? extractor.compute(stream) : Float32List(0);
+        events.send({'type': 'embedding', 'vector': vec});
+      } catch (e) {
+        events.send({'type': 'error', 'message': '$e'});
+      } finally {
+        stream.free();
+      }
+    }
+  } catch (e) {
+    events.send({'type': 'error', 'message': '$e'});
+  } finally {
+    try { extractor?.free(); } catch (_) {}
+    commands.close();
+  }
+}
+
 class OwnerVoiceService {
   OwnerVoiceService._();
   static final instance = OwnerVoiceService._();
@@ -68,12 +226,15 @@ class OwnerVoiceService {
   static const int requiredSamples = 5;
   static const int sampleRate = 16000;
   static const double minEnrollVoicedSeconds = 0.85;
-  static const double minVerifyVoicedSeconds = 0.55;
+  static const double minVerifyVoicedSeconds = 0.42;
   static const double defaultThreshold = 0.40;
   static const double minSampleConsistency = 0.45;
 
+  final _WarmSpeakerWorker _worker = _WarmSpeakerWorker();
   final List<Float32List> _pendingEmbeddings = [];
   double _threshold = defaultThreshold;
+
+  Future<void> releaseIdleModels() => _worker.unload();
 
   double get threshold => _threshold;
   int get pendingSampleCount => _pendingEmbeddings.length;
@@ -249,14 +410,14 @@ class OwnerVoiceService {
       threshold: _threshold,
       voicedSeconds: voicedSec,
       reason: accepted
-          ? 'Owner voice matched (${best.toStringAsFixed(2)} >= ${_threshold.toStringAsFixed(2)}).'
-          : 'Owner voice not recognized (${best.toStringAsFixed(2)} < ${_threshold.toStringAsFixed(2)}).',
+          ? 'Owner voice matched (${best.toStringAsFixed(2)}).'
+          : 'I didn’t recognize your voice (${best.toStringAsFixed(2)}).',
     );
   }
 
   /// Trims silence by per-frame RMS (matching j2.0 `_energy_trim`) and runs
   /// `sherpa_onnx.SpeakerEmbeddingExtractor` inside a short-lived isolate.
-  static Future<(Float32List?, double, String)> _extractEmbedding({
+  Future<(Float32List?, double, String)> _extractEmbedding({
     required String modelPath,
     required Float32List audio16k,
     required double minVoicedSeconds,
@@ -267,7 +428,7 @@ class OwnerVoiceService {
       return (
         null,
         voicedSeconds,
-        'Speech too short (${voicedSeconds.toStringAsFixed(2)}s < ${minVoicedSeconds.toStringAsFixed(2)}s). Speak a bit longer.',
+        'Sorry, I didn’t hear enough. Try speaking a little longer.',
       );
     }
     var sumSq = 0.0;
@@ -276,7 +437,7 @@ class OwnerVoiceService {
     }
     final rms = math.sqrt(sumSq / trimmed.length);
     if (rms < 0.004) {
-      return (null, voicedSeconds, 'Microphone input too quiet (RMS ${rms.toStringAsFixed(4)}).');
+      return (null, voicedSeconds, 'That sounded too quiet. Try speaking a bit closer.');
     }
     final normalized = Float32List(trimmed.length);
     final gain = rms < 0.08 ? math.min(6.0, 0.08 / rms) : 1.0;
@@ -285,29 +446,9 @@ class OwnerVoiceService {
     }
 
     try {
-      final raw = await Isolate.run<Float32List>(() async {
-        await sherpa.initBindingsAsync();
-        final extractor = sherpa.SpeakerEmbeddingExtractor(
-          config: sherpa.SpeakerEmbeddingExtractorConfig(
-            model: modelPath,
-            numThreads: 2,
-            debug: false,
-            provider: 'cpu',
-          ),
-        );
-        final stream = extractor.createStream();
-        try {
-          stream.acceptWaveform(samples: normalized, sampleRate: sampleRate);
-          stream.inputFinished();
-          if (!extractor.isReady(stream)) return Float32List(0);
-          return extractor.compute(stream);
-        } finally {
-          stream.free();
-          extractor.free();
-        }
-      });
+      final raw = await _worker.extract(modelPath: modelPath, samples: normalized);
       if (raw.isEmpty) {
-        return (null, voicedSeconds, 'Not enough speech frames for embedding extraction.');
+        return (null, voicedSeconds, 'Not enough speech to check your voice. Try again.');
       }
       return (_l2Normalize(raw), voicedSeconds, 'ok');
     } catch (error) {

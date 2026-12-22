@@ -30,7 +30,7 @@ class LocalRuntimeConfig {
   const LocalRuntimeConfig({
     this.contextSize = 2048,
     this.threadCount = 0,
-    this.maxTokens = 384,
+    this.maxTokens = 128,
     this.gpuMode = GpuMode.cpuOnly,
   });
 
@@ -58,7 +58,7 @@ class LocalRuntimeConfig {
     final tokenOptions = const [128, 256, 384, 512];
     final safeTokens = tokenOptions.contains(maxTokens) && maxTokens <= safeContext ~/ 2
         ? maxTokens
-        : (safeContext >= 1024 ? 384 : 128);
+        : 128;
     return LocalRuntimeConfig(
       contextSize: safeContext,
       threadCount: const [0, 1, 2, 3, 4].contains(threadCount) ? threadCount : 0,
@@ -153,11 +153,11 @@ class LocalRuntimePreferences {
     if (!forceRefresh && _cachedConfig != null) return _cachedConfig!;
     final context = int.tryParse((await _safeRead(_contextKey)) ?? '2048');
     final threads = int.tryParse((await _safeRead(_threadsKey)) ?? '0');
-    final tokens = int.tryParse((await _safeRead(_tokensKey)) ?? '384');
+    final tokens = int.tryParse((await _safeRead(_tokensKey)) ?? '128');
     final config = LocalRuntimeConfig(
       contextSize: context ?? 2048,
       threadCount: threads ?? 0,
-      maxTokens: tokens ?? 384,
+      maxTokens: tokens ?? 128,
       gpuMode: GpuMode.cpuOnly,
     ).validated();
     _cachedConfig = config;

@@ -281,7 +281,7 @@ void main() {
         userConfirmed: true,
         preferDirectCall: pending.directCallEligible,
       );
-      expect(done.message, contains('Calling Mummy now'));
+      expect(done.message, contains('Calling Mummy'));
       expect(bridge.directCalls, 1);
       expect(bridge.dialerCalls, 0);
       expect(bridge.lastDirectNumber, '+919811112222');

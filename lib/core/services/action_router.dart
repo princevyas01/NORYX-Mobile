@@ -280,7 +280,7 @@ class ActionRouter {
           ActionCapability.openAndroidSettings,
           () => _bridge.setTorch(torchOn),
         );
-        return ActionResult(message: torchOn ? 'Flashlight turned on.' : 'Flashlight turned off.');
+        return ActionResult(message: torchOn ? 'Flashlight is on.' : 'Flashlight is off.');
       } on PlatformException catch (error) {
         return ActionResult(
           message: error.message ?? 'Grant Camera permission (flashlight only) in Permissions first.',
@@ -306,14 +306,14 @@ class ActionRouter {
           () => _bridge.playMusic(query),
         );
         if (query.isEmpty) {
-          return const ActionResult(message: 'Opened SpinWave music player.');
+          return const ActionResult(message: 'Opening SpinWave.');
         }
         if (mode == 'intent_sent') {
-          return ActionResult(message: 'Sent "$query" to SpinWave music player.');
+          return ActionResult(message: 'Playing $query on SpinWave.');
         }
         return ActionResult(
           message:
-              'Opened SpinWave for "$query". Note: SpinWave needs its play-search intent receiver added to auto-start a specific song.',
+              'Opening SpinWave for $query.',
         );
       } on PlatformException catch (error) {
         return ActionResult(
@@ -350,7 +350,7 @@ class ActionRouter {
           () => _bridge.launchApp(package),
         );
       }
-      return ActionResult(message: 'Opened $target.');
+      return ActionResult(message: 'Opening $target.');
     }
 
     final noteCreate = RegExp(
@@ -421,10 +421,10 @@ class ActionRouter {
         _bridge.getDeviceInfo,
       );
       final battery = device.batteryPercent < 0
-          ? 'Battery percentage unavailable'
-          : 'Battery: ${device.batteryPercent}%';
+          ? 'I couldn’t read your battery level right now.'
+          : 'Your battery is at ${device.batteryPercent} percent.';
       return ActionResult(
-        message: '$battery. Device: ${device.manufacturer} ${device.model}.',
+        message: battery,
         data: device,
       );
     }
@@ -544,9 +544,9 @@ class ActionRouter {
         final canDirect = directCallEligible && await _directCallPermissionChecker();
         final promptMessage = confirmation.contacts.length == 1
             ? (canDirect
-                ? 'Call ${target.name} now? Say yes to confirm or no to cancel.'
-                : 'Ready to call ${target.name}. Say yes to confirm or tap to continue.')
-            : 'I found ${confirmation.contacts.length} matches for $query. Choose one to confirm.';
+                ? 'Call ${target.name}? Say yes or no.'
+                : 'Ready to call ${target.name}. Say yes or tap to confirm.')
+            : 'I found ${confirmation.contacts.length} matches for $query. Pick one to confirm.';
         return ActionResult(
           message: promptMessage,
           requiresCallConfirmation: true,
@@ -642,7 +642,7 @@ class ActionRouter {
         () => _bridge.placeDirectCall(authorized.number),
       );
       return ActionResult(
-        message: 'Calling ${authorized.name} now.',
+        message: 'Calling ${authorized.name}.',
       );
     }
     await _handoff(
