@@ -40,8 +40,6 @@ class _NoryxAppState extends State<NoryxApp> {
         if (nav != null && !NoryxVoiceAssistantService.instance.overlayOpen.value) {
           NoryxVoiceAssistantService.instance.overlayOpen.value = true;
           nav.push(MaterialPageRoute(builder: (_) => const WakeOverlayScreen()));
-        } else if (nav != null) {
-          nav.push(MaterialPageRoute(builder: (_) => const WakeOverlayScreen()));
         }
       }
     });
@@ -156,6 +154,7 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
   @override
   void didHaveMemoryPressure() {
     unawaited(LocalLlmService.instance.unload());
+    unawaited(NoryxVoiceAssistantService.instance.releaseIdleModels());
   }
 
   @override
@@ -166,6 +165,9 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
       // NORYX does not keep an LLM loaded for background inference.
       if (LocalLlmService.instance.hasActiveWork) {
         unawaited(LocalLlmService.instance.unload());
+      }
+      if (!NoryxVoiceAssistantService.instance.isArmed.value) {
+        unawaited(NoryxVoiceAssistantService.instance.releaseIdleModels());
       }
     }
   }
@@ -192,7 +194,13 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
         bottom: false,
         child: Padding(
           padding: const EdgeInsets.only(bottom: 78),
-          child: IndexedStack(index: _index, children: _pages),
+          child: IndexedStack(
+            index: _index,
+            children: List<Widget>.generate(
+              _pages.length,
+              (i) => TickerMode(enabled: i == _index, child: _pages[i]),
+            ),
+          ),
         ),
       ),
       bottomNavigationBar: SafeArea(

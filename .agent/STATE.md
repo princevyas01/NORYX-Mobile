@@ -3,50 +3,42 @@
 **Project:** NORYX Mobile (`com.noryx.mobile`)  
 **Canonical Workspace:** `E:\noryx\NORYX_WORK\canonical`  
 **Git Branch:** `integration/m0102-m017-completion`  
-**Git Commit:** `ee48a1b`  
-**Updated:** 2026-12-22T20:16+05:30
+**Updated:** 2026-12-22T21:25+05:30
 
-## Verified Host & Build Status (v7)
+## Verified Host & Build Status (v8)
 
-- `flutter analyze --no-fatal-infos`: **0 errors, 0 warnings** (22 info lints)
-- `flutter test`: **176/176 passed** (including Whisper normalization, Hinglish commands, Quick Contacts direct-call flow, SpinWave music routing, TTS text sanitizer, and KWS regression guard)
-- Python `sherpa-onnx 2.0.4` TTS empirical verification:
-  - Confirmed `espeak-ng-data` (`dataDir`) returns `sr=0, n=0` on BOTH Piper & Kokoro in `sherpa-onnx 2.0.4`
-  - Confirmed bundled `assets/tts/lexicon-en-us.txt` (SHA-256 base `8b67ae54...` + 20 verified NORYX custom words) synthesizes `"Hey Noryx, opening WhatsApp and calling Mummy."` cleanly: **Piper** `16 kHz / 51,968 samples (max 0.64)`, **Kokoro v0.19** `24 kHz / 65,283 samples (max 0.36)`
-- `app-release.apk` (v7, full release with `NoryxAccessibilityService` + `CALL_PHONE` + `USE_FULL_SCREEN_INTENT` + `com.vibeflow.music_player` `<queries>`): `127,546,413` B (`arm64-v8a`) · `v2+v3` RSA-4096 verified · 16 KB `zipalign=0` · SHA-256 `5D44D67C90BE632D170AA94AF0AE009AA26F17C98F2EC561C32795412A109DD8`
-- `app-diagnostic-no-accessibility.apk` (v7, ready for `adb install -r`): `128,093,073` B (`arm64-v8a`) · `v2+v3` RSA-4096 verified · 16 KB `zipalign=0` · SHA-256 `0B4EFAF2BA5D6449D3F379CE1BBF308D0DFE8F7C9C67339047667AEC95F9E760`
-- **Physical device:** `e5faa267` (`realme RMX3853`) was **not connected** during v7 packaging; v5 (`d99bb8c`) was previously device-verified live (551 ms cold start, 0 crashes, live `ARMED` KWS). Install v7 via `adb install -r` once USB is reconnected.
+- `flutter analyze --no-fatal-infos`: **0 errors, 0 warnings** (20 info lints — 2 fewer than v7)
+- `flutter test`: **180/180 passed** (includes new `v8_runtime_fixes_test.dart` & `v8_ui_smoke_test.dart` proving corrupt `bad base-64` recovery, immediate `ModelsScreen` render, no phone-width overflow, and GPU `NoryxHoloEntity` `TickerMode` pause)
+- `app-release.apk` (v8, full release with `NoryxAccessibilityService` + `CALL_PHONE` + `USE_FULL_SCREEN_INTENT` + `com.vibeflow.music_player` `<queries>`): `127,546,409` B (`arm64-v8a`) · `v2+v3` RSA-4096 verified · 16 KB `zipalign=0` · SHA-256 `a43369832eb2cbbadee54bf9d7759aff7b7abe627e49b01bc730c85d2bc94f1c`
+- `app-diagnostic-no-accessibility.apk` (v8, ready for `adb install -r`): `128,093,063` B (`arm64-v8a`) · `v2+v3` RSA-4096 verified · 16 KB `zipalign=0` · SHA-256 `3d3d7c9da7262e044bc9ac7dd5f3b97a8b95a946417aa78a04ec42fd3438d7d4`
+- **Physical device:** `e5faa267` (`realme RMX3853`) was **not connected** during v8 build/verification (`adb devices -l` empty). v5 (`d99bb8c`) was the last live-verified build on device. Install v8 via `adb install -r` once USB is reconnected and run `dumpsys gfxinfo com.noryx.mobile` + live Model Manager + voice command checks.
 
-## Completed in `ee48a1b` (v7)
+## Root Causes Fixed in v8
 
-1. **Real Offline Speech Output (`lib/core/services/noryx_tts_service.dart` + `assets/tts/lexicon-en-us.txt` + `MainActivity.kt`):**
-   - Root-caused silent TTS: `sherpa-onnx 2.0.4` ignores `dataDir` / `espeak-ng-data`, and prior `catch (_) {}` hid all failures.
-   - Bundled official `lexicon-en-us.txt` + 20 verified custom words (`whatsapp`, `gmail`, `noryx`, `instagram`, `hindi`, `marathi`, `hinglish`, `mummyji`, `papaji`, etc.).
-   - Wired **Kokoro v0.19** (`OfflineTtsKokoroModelConfig`) AND **Piper/VITS** (`OfflineTtsVitsModelConfig`) with `USAGE_MEDIA` `AudioTrack` output.
-   - Added strictly-offline Android `TextToSpeech` fallback (`!voice.isNetworkConnectionRequired` only — never cloud voices) for instant speech before downloading neural TTS or when speaking Devanagari text.
-   - Added KWS echo suppression during playback + 700 ms cooldown.
-   - Wired voice reply speaker toggle (ON by default) + Push-to-Talk Mic button directly into **Assistant (`ChatScreen`)** (works even without KWS pack installed).
-2. **Natural Verbal Instruction Parsing (`lib/core/services/action_router.dart`):**
-   - `normalizeSpokenCommand()` strips Whisper noise tags (`[BLANK_AUDIO]`, `(music)` while preserving phone area codes like `+91 (98765) 43210`), leading wake phrase (`"Hey NORYX,"`), polite fillers, trailing punctuation, and Hinglish patterns (`"Mummy ko call karo"`, `"WhatsApp kholo"`, `"Kesariya bajao"`).
-   - Added `"turn on/off flashlight"` (`setTorch`) and common app synonyms.
-   - Trims command audio gently (`energyTrim(rmsFloor: 0.008)` + 160 ms padding) before Whisper decoding.
-3. **In-App Quick Contacts & Optional Direct Call (`saved_contacts` SQLite v3 + `lib/features/contacts/saved_contacts_screen.dart`):**
-   - Added `saved_contacts` table (transactional v2→v3 migration, preserves all existing notes/reminders/memories).
-   - `ActionRouter` checks user-saved Quick Contacts FIRST (zero `ContactsContract` scan when matched).
-   - Added optional `CALL_PHONE` runtime permission + `placeDirectCall` (`Intent.ACTION_CALL`) after **one-step verbal `"Yes / No"` or tap confirmation** right on `WakeOverlayScreen` (and `ChatScreen`). Falls back to `ACTION_DIAL` if permission not granted or contact disables direct call.
-   - Never dials unconfirmed, never exposes calling to LLM/background principals.
-4. **SpinWave External Music Player Routing (`com.vibeflow.music_player` from `C:\music`):**
-   - Added `com.vibeflow.music_player` to `<queries>` & launch allowlist (SpinWave code kept completely separate, NOT merged into NORYX).
-   - Added `playMusic(query)` sending `MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH` targeting `com.vibeflow.music_player`, with launch fallback if SpinWave lacks that intent filter.
-   - **Honest gap:** Inspected `C:\music\android\app\src\main\AndroidManifest.xml` and `MainActivity.kt` — SpinWave currently only declares `MAIN/LAUNCHER` and does not yet handle `MEDIA_PLAY_FROM_SEARCH`. So NORYX opens SpinWave and sends the query intent, and SpinWave will need a small intent receiver added to auto-start a specific track.
-5. **Gallery White Theme (`g2/luma_next`) + `384×384` Razor-Sharp Particle Entity:**
-   - Adopted `luma_next`'s Warm Rice / Studio Paper palette (`#F6F4EF` canvas, `#FFFFFF` hairline cards, `#0A0A0C` ink, `#F5C842` / `#FFF3C4` solar gold accents, frosted floating pill dock).
-   - Kept the obsidian dark canvas exclusively for the `NoryxHoloEntity` display frame and lock-screen `WakeOverlayScreen`.
-   - Upgraded `NoryxHoloEntity` from `196×196` → **`384×384`** (`FilterQuality.medium`, tight `0.80/0.05` HDR splat) plus a native-resolution GPU `drawPoints` starlight dust pass so the molten-gold character renders sharply on high-DPI displays.
+1. **Model Screen infinite spinner & models failing to load (`local_runtime_preferences.dart`, `secure_store.dart`, `models_screen.dart`, `model_store.dart`):**
+   - Root cause verified in RMX3853 `task-995.log` (`E FlutterSecureStorage: java.lang.IllegalArgumentException: bad base-64`): unhandled `PlatformException` left `ModelsScreen._config == null`, trapping the UI on a full-screen `CircularProgressIndicator()`, and broke `_findAsrModel()`, `_findTtsModel()`, and `ChatScreen`.
+   - Added per-key corrupt-entry recovery + in-memory cache in `LocalRuntimePreferences` (deletes ONLY the unreadable non-secret preference key, preserves healthy keys, surfaces recovery warning banner). Fail-closed safe reads added in `SecureStore`.
+   - `ModelsScreen` now initializes default `LocalRuntimeConfig()`, renders immediately with top progress bar & error banner, applies 5s timeout on `getDeviceInfo()`, auto-reconnects installed non-LLM roles (and LLMs only when storage recovery occurred so manual Disconnect stays respected), updates outdated role notes, and fixes a 25 px `LOCAL INFERENCE POLICY` header overflow caught by widget testing.
+   - `ModelStore.listFiles()` no longer re-SHA-256-hashes the KWS pack on every screen open (strict full SHA-256 remains enforced on imports, inspection, `acquireKwsPackLease()`, and `LocalLlmService.load()`), and `verifyImportedFile()` / download SHA-256 hashing now run in `Isolate.run(...)`.
+2. **Severe app lag (`noryx_holo_entity.dart`, `noryx_app.dart`, `home_screen.dart`, `wake_overlay_screen.dart`, `security_screen.dart`):**
+   - Replaced the `384×384` CPU pixel loop (`147,456` px `math.exp`/`math.pow` + `589 KB` `decodeImageFromPixels` every 34 ms on UI isolate) with a pure GPU-accelerated `CustomPainter` using cached `RadialGradient` shaders + preallocated `Float32List` buffers + additive `canvas.drawRawPoints` inside a `RepaintBoundary` (zero `setState` per frame, zero per-frame allocations, crisp native DPI).
+   - Automatic `Ticker` pause when inactive, covered by another route (`noryxRouteObserver`), in an inactive `IndexedStack` tab (`TickerMode` in `noryx_app.dart`), or backgrounded (`WidgetsBindingObserver`).
+   - Direct `stateListenable` / `energyListenable` binding removes 10 Hz widget rebuilds.
+   - Fixed duplicate `WakeOverlayScreen` push in `noryx_app.dart` and ensured `overlayOpen` resets on `dispose()` (including Android Back button).
+   - Cached `_speakerStatus` future in `SecurityScreen` instead of invoking native `MethodChannel` inside `build()`.
+   - Updated outdated capability summary labels in `DiagnosticsScreen`.
+3. **Voice listening & command response bugs (`noryx_voice_assistant_service.dart`, `noryx_tts_service.dart`, `android_bridge.dart`, `MainActivity.kt`, `action_router.dart`, `owner_voice_service.dart`):**
+   - Fixed `captureSingleUtterance()` when already armed (`_activeSampleCallback` now feeds `stopOnSilence` and early finish).
+   - Fixed unarmed `captureSingleUtterance()` silently hanging 6 seconds on `CAPTURE_STOP_IN_PROGRESS` / `PREVIOUS_CAPTURE_STOP_UNCONFIRMED` (now handles `error` + `onError` events immediately and retries cleanly with a fresh `captureId`).
+   - Fixed armed `_onAudioEvent` silently swallowing native `type == 'error'` events, raised KWS headroom (`maxOutstandingFrames: 12`), and gated `triggerManualWakeTurn()` on runtime mic + notification permissions.
+   - Added reusable warm Whisper isolate (`_WarmWhisperWorker`) with 45-second idle auto-unload + immediate unload on memory pressure / background (when unarmed).
+   - Switched neural TTS IPC to packed PCM16 `Uint8List` (`playPcm16` decoded off UI thread in `MainActivity.kt`) and added timeouts (20s synth / 18s playback / 15s Dart + 14s Kotlin offline TTS) so `isSpeaking` can never lock `true`.
+   - Fixed `normalizeSpokenCommand()` to strip Whisper verb commas via `replaceFirstMapped` (`"Play, Kesariya."` → `"Play Kesariya"`) and added Hinglish torch phrases (`"torch jalao"`, `"flashlight band karo"`).
+   - Improved `OwnerVoiceService.verifyAudio()` missing-model message.
 
 ## Honest Remaining Gaps
 
-- **v7 not yet installed/verified live on RMX3853** (USB disconnected at packaging time).
+- **v8 NOT yet device-verified on RMX3853** (USB disconnected during build/packaging).
 - **SpinWave auto-play:** Needs a `MEDIA_PLAY_FROM_SEARCH` intent receiver added inside `C:\music` (separate project, not modified here).
 - **Hardware-DSP hotword:** Stock Android 16 / ColorOS still restricts always-off DSP hotword to privileged `ROLE_ASSISTANT` apps; NORYX uses a user-armed foreground KWS service.
 - **No official Marathi Piper TTS** in `sherpa-onnx` yet (device offline voice handles Devanagari fallback if installed on the phone).

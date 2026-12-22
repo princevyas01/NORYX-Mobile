@@ -30,13 +30,14 @@ class _ModelsScreenState extends State<ModelsScreen> {
   Map<ModelRole, List<FileSystemEntity>> _files = const {};
   Set<String> _installedIds = const {};
   final Map<ModelRole, String?> _selectedRoleIds = {};
-  LocalRuntimeConfig? _config;
+  LocalRuntimeConfig _config = const LocalRuntimeConfig();
   DeviceSnapshot? _device;
   final Map<String, GgufMetadata> _metadata = {};
   final Map<String, RuntimeBudgetAssessment> _assessments = {};
   final Map<String, Future<int>> _fileSizeFutures = {};
 
   bool _loadingInventory = true;
+  bool _loadingDevice = true;
   bool _savingConfig = false;
   String? _workingPath;
   String? _selectedModelPath;
@@ -69,19 +70,56 @@ class _ModelsScreenState extends State<ModelsScreen> {
     });
   }
 
-  Future<void> _loadAll() async {
+  Future<void> _loadAll({bool forcePrefsRefresh = false}) async {
     await Future.wait([
       _refreshInventory(),
-      _loadConfiguration(),
+      _loadConfiguration(forceRefresh: forcePrefsRefresh),
       _loadDeviceSnapshot(),
-      _loadSelectedModels(),
+      _loadSelectedModels(forceRefresh: forcePrefsRefresh),
     ]);
+    await _autoReconnectInstalledRolesIfUnset();
+  }
+
+  /// If a role model is already on disk and nothing is selected yet,
+  /// automatically reconnect it so Model Manager reflects reality. For LLM
+  /// files, only auto-reconnect if secure storage recovered a corrupt key so an
+  /// explicit user "Disconnect" is always respected.
+  Future<void> _autoReconnectInstalledRolesIfUnset() async {
+    var changed = false;
+    for (final role in ModelRole.values) {
+      if (role == ModelRole.llm) continue;
+      if (_selectedRoleIds[role] != null) continue;
+      final match = catalogEntriesForRole(role)
+          .where((e) => _installedIds.contains(e.id))
+          .firstOrNull;
+      if (match != null) {
+        _selectedRoleIds[role] = match.id;
+        await _prefs.selectRoleModel(role, match.id);
+        changed = true;
+      }
+    }
+    if (_selectedModelPath == null && _prefs.lastStorageWarning != null) {
+      for (final llm in kRecommendedGgufModels) {
+        final file = _findLlmFileByName(llm.fileName);
+        if (file != null) {
+          _selectedModelPath = file.path;
+          await _prefs.selectModelPath(file.path);
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed && mounted) setState(() {});
   }
 
   Future<void> _refreshInventory() async {
     try {
-      final files = await _store.listFiles();
-      final installed = await _store.listInstalledCatalogIds();
+      final results = await Future.wait<Object>([
+        _store.listFiles(),
+        _store.listInstalledCatalogIds(),
+      ]);
+      final files = results[0] as Map<ModelRole, List<FileSystemEntity>>;
+      final installed = results[1] as Set<String>;
       _fileSizeFutures.clear();
       if (!mounted) return;
       setState(() {
@@ -96,18 +134,25 @@ class _ModelsScreenState extends State<ModelsScreen> {
     }
   }
 
-  Future<void> _loadConfiguration() async {
+  Future<void> _loadConfiguration({bool forceRefresh = false}) async {
     try {
-      final value = await _prefs.read();
-      if (mounted) setState(() => _config = value);
+      final value = await _prefs.read(forceRefresh: forceRefresh);
+      if (!mounted) return;
+      setState(() => _config = value);
+      final warn = _prefs.lastStorageWarning;
+      if (warn != null && _status == null) {
+        _setStatus(warn, isError: false);
+      }
     } catch (error) {
-      _setStatus('Could not read local runtime preferences: $error', isError: true);
+      if (!mounted) return;
+      setState(() => _config = const LocalRuntimeConfig());
+      _setStatus('Using default local runtime settings ($error).', isError: true);
     }
   }
 
-  Future<void> _loadSelectedModels() async {
+  Future<void> _loadSelectedModels({bool forceRefresh = false}) async {
     try {
-      final llmPath = await _prefs.readSelectedModelPath();
+      final llmPath = await _prefs.readSelectedModelPath(forceRefresh: forceRefresh);
       String? validLlmPath = llmPath;
       if (llmPath != null && !await File(llmPath).exists()) {
         await _prefs.clearSelectedModelPath();
@@ -117,7 +162,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
       final roleSelections = <ModelRole, String?>{};
       for (final role in ModelRole.values) {
         if (role == ModelRole.llm) continue;
-        roleSelections[role] = await _prefs.readSelectedRoleModel(role);
+        roleSelections[role] = await _prefs.readSelectedRoleModel(role, forceRefresh: forceRefresh);
       }
       if (!mounted) return;
       setState(() {
@@ -133,9 +178,17 @@ class _ModelsScreenState extends State<ModelsScreen> {
 
   Future<void> _loadDeviceSnapshot() async {
     try {
-      final value = await AndroidBridge().getDeviceInfo();
-      if (mounted) setState(() => _device = value);
+      final value = await AndroidBridge()
+          .getDeviceInfo()
+          .timeout(const Duration(seconds: 5));
+      if (mounted) {
+        setState(() {
+          _device = value;
+          _loadingDevice = false;
+        });
+      }
     } catch (error) {
+      if (mounted) setState(() => _loadingDevice = false);
       _setStatus('Device resource information unavailable: $error', isError: true);
     }
   }
@@ -182,7 +235,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
       var msg = 'GGUF header verified offline.';
       try {
         device = await AndroidBridge().getDeviceInfo();
-        final config = _config ?? await _prefs.read();
+        final config = _config;
         assessment = LocalRuntimePolicy.assess(
           device: device,
           metadata: metadata,
@@ -220,7 +273,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         throw StateError('SHA-256 integrity check failed. Delete and re-download this model.');
       }
       final metadata = await GgufInspector.inspect(file);
-      final config = _config ?? await _prefs.read();
+      final config = _config;
       if (metadata.tensorCount <= 0) {
         throw StateError('This GGUF contains no tensors.');
       }
@@ -281,7 +334,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
       );
       final file = File(record.path);
       final metadata = await GgufInspector.inspect(file);
-      final config = _config ?? await _prefs.read();
+      final config = _config;
       var autoConnected = false;
       if (metadata.tensorCount > 0 &&
           metadata.contextLength != null &&
@@ -344,9 +397,14 @@ class _ModelsScreenState extends State<ModelsScreen> {
       await _prefs.selectRoleModel(entry.role, entry.id);
       if (mounted) setState(() => _selectedRoleIds[entry.role] = entry.id);
       await _refreshInventory();
-      final runtimeNote = entry.role == ModelRole.kws
-          ? 'Auto-connected to the Security Centre wake-word diagnostic.'
-          : 'SHA-256 verified and selected. Note: ${entry.role.label} inference runtime wiring is still pending.';
+      final runtimeNote = switch (entry.role) {
+        ModelRole.kws => 'Auto-connected to Home → Arm Hey NORYX & Security Centre.',
+        ModelRole.asr => 'Auto-connected for offline speech-to-text commands.',
+        ModelRole.speaker => 'Auto-connected for 5-sample owner voice enrollment in Security Centre.',
+        ModelRole.tts => 'Auto-connected for neural voice replies with bundled lexicon.',
+        ModelRole.vad => 'SHA-256 verified and stored (RMS speech trim is active).',
+        ModelRole.llm => 'Auto-connected for on-demand local reasoning.',
+      };
       _setStatus('Downloaded and connected "${entry.name}". $runtimeNote');
     } catch (error) {
       _setStatus('Download failed for "${entry.name}": $error', isError: true);
@@ -439,7 +497,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
         appBar: AppBar(
           title: const Text('Model manager'),
           actions: [
-            IconButton(tooltip: 'Refresh inventory', onPressed: _loadAll, icon: const Icon(Icons.refresh)),
+            IconButton(
+              tooltip: 'Refresh inventory',
+              onPressed: () => _loadAll(forcePrefsRefresh: true),
+              icon: const Icon(Icons.refresh),
+            ),
             if (_llm.isLoaded)
               IconButton(
                 tooltip: 'Unload model from RAM',
@@ -448,15 +510,17 @@ class _ModelsScreenState extends State<ModelsScreen> {
               ),
           ],
         ),
-        body: _loadingInventory || config == null
-            ? const Center(child: CircularProgressIndicator())
-            : ListView(
-                padding: const EdgeInsets.all(16),
-                children: [
-                  if (_status != null) ...[
-                    _statusBanner(_status!, isError: _statusIsError),
-                    const SizedBox(height: 12),
-                  ],
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            if (_loadingInventory) ...[
+              const LinearProgressIndicator(minHeight: 2),
+              const SizedBox(height: 10),
+            ],
+            if (_status != null) ...[
+              _statusBanner(_status!, isError: _statusIsError),
+              const SizedBox(height: 12),
+            ],
                   _connectedSummaryCard(activePath),
                   const SizedBox(height: 12),
                   _resourceCard(),
@@ -1054,7 +1118,12 @@ class _ModelsScreenState extends State<ModelsScreen> {
               const Row(children: [
                 Icon(Icons.tune, color: NoryxTheme.cyan),
                 SizedBox(width: 9),
-                Text('LOCAL INFERENCE POLICY', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1.1)),
+                Expanded(
+                  child: Text(
+                    'LOCAL INFERENCE POLICY',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, letterSpacing: 1.0),
+                  ),
+                ),
               ]),
               const SizedBox(height: 8),
               const Text(
@@ -1154,12 +1223,24 @@ class _ModelsScreenState extends State<ModelsScreen> {
   Widget _resourceCard() {
     final device = _device;
     if (device == null) {
-      return const Card(
+      return Card(
         child: Padding(
-          padding: EdgeInsets.all(14),
-          child: Text(
-            'System memory and thermal information unavailable. Model loading fails closed without live telemetry.',
-            style: TextStyle(color: NoryxTheme.muted, height: 1.4),
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              if (_loadingDevice) ...[
+                const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 10),
+              ],
+              Expanded(
+                child: Text(
+                  _loadingDevice
+                      ? 'Reading device RAM, GPU, and thermal headroom…'
+                      : 'System memory and thermal information unavailable. Model loading fails closed without live telemetry.',
+                  style: const TextStyle(color: NoryxTheme.muted, height: 1.4, fontSize: 12),
+                ),
+              ),
+            ],
           ),
         ),
       );

@@ -7,7 +7,6 @@ import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
 import '../chat/chat_screen.dart';
 import '../contacts/saved_contacts_screen.dart';
-import '../holo/noryx_holo_controller.dart';
 import '../holo/noryx_holo_entity.dart';
 import '../holo/wake_overlay_screen.dart';
 import '../models/models_screen.dart';
@@ -64,8 +63,20 @@ class _HomeScreenState extends State<HomeScreen> {
       await voice.armWakeAssistant();
     } catch (error) {
       if (mounted) {
+        final msg = '$error';
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('$error')),
+          SnackBar(
+            content: Text(msg),
+            action: msg.toLowerCase().contains('model manager')
+                ? SnackBarAction(
+                    label: 'Models',
+                    textColor: NoryxTheme.solarGold,
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const ModelsScreen()),
+                    ),
+                  )
+                : null,
+          ),
         );
       }
     }
@@ -137,16 +148,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const WakeOverlayScreen()),
                 ),
-                child: ValueListenableBuilder<AssistantHoloState>(
-                  valueListenable: voice.holoState,
-                  builder: (_, st, _) => ValueListenableBuilder<double>(
-                    valueListenable: voice.audioEnergy,
-                    builder: (_, energy, _) => NoryxHoloEntity(
-                      size: 224,
-                      state: st,
-                      audioEnergy: energy,
-                    ),
-                  ),
+                child: NoryxHoloEntity(
+                  size: 224,
+                  stateListenable: voice.holoState,
+                  energyListenable: voice.audioEnergy,
                 ),
               ),
               const SizedBox(height: 10),

@@ -205,7 +205,7 @@ class OwnerVoiceService {
         score: 0,
         threshold: _threshold,
         voicedSeconds: 0,
-        reason: 'Owner verification model is not downloaded.',
+        reason: 'Owner voice model missing. Re-download it in Model Manager or delete the profile in Security Centre.',
       );
     }
     final profiles = await NoryxSpeakerBridge.instance.loadProfiles();

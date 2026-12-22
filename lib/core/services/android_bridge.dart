@@ -17,6 +17,8 @@ class AndroidBridge {
 
   Future<void> playPcm({required List<double> samples, required int sampleRate}) =>
       _channel.invokeMethod<void>('playPcm', {'samples': samples, 'sampleRate': sampleRate});
+  Future<void> playPcm16({required Uint8List pcm16, required int sampleRate}) =>
+      _channel.invokeMethod<void>('playPcm16', {'pcm16': pcm16, 'sampleRate': sampleRate});
   Future<void> stopPcm() => _channel.invokeMethod<void>('stopPcm');
   Future<bool> speakOfflineSystemTts({
     required String text,

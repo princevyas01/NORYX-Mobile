@@ -166,7 +166,7 @@ class NoryxTtsService {
         if (desc != null) {
           try {
             final lexiconPath = await _ensureLexiconPath();
-            final audio = await Isolate.run<({List<double> samples, int sampleRate})>(() async {
+            final audio = await Isolate.run<({Uint8List pcm16, int sampleRate})>(() async {
               await sherpa.initBindingsAsync();
               final modelConfig = desc.kind == 'kokoro'
                   ? sherpa.OfflineTtsModelConfig(
@@ -191,18 +191,27 @@ class NoryxTtsService {
               final tts = sherpa.OfflineTts(sherpa.OfflineTtsConfig(model: modelConfig));
               try {
                 final generated = tts.generate(text: text, sid: 0, speed: speed);
+                final src = generated.samples;
+                final pcm = Uint8List(src.length * 2);
+                final bd = ByteData.sublistView(pcm);
+                for (var i = 0; i < src.length; i++) {
+                  final clamped = src[i].clamp(-1.0, 1.0);
+                  bd.setInt16(i * 2, (clamped * 32767.0).round(), Endian.little);
+                }
                 return (
-                  samples: generated.samples.map((e) => e.toDouble()).toList(growable: false),
+                  pcm16: pcm,
                   sampleRate: generated.sampleRate,
                 );
               } finally {
                 tts.free();
               }
-            });
-            if (audio.samples.isNotEmpty && audio.sampleRate > 0) {
+            }).timeout(const Duration(seconds: 20));
+            if (audio.pcm16.isNotEmpty && audio.sampleRate > 0) {
               final label = desc.kind == 'kokoro' ? 'Kokoro Neural' : 'Piper Neural';
               activeEngineLabel.value = label;
-              await _bridge.playPcm(samples: audio.samples, sampleRate: audio.sampleRate);
+              await _bridge
+                  .playPcm16(pcm16: audio.pcm16, sampleRate: audio.sampleRate)
+                  .timeout(const Duration(seconds: 18));
               return TtsSpeakResult(spoken: true, engineLabel: label);
             }
             neuralError = 'Neural TTS (${desc.id}) returned empty audio.';
@@ -215,11 +224,13 @@ class NoryxTtsService {
       // 2. Strictly offline Android TextToSpeech fallback (!isNetworkConnectionRequired ONLY)
       if (useOfflineDeviceFallback.value) {
         try {
-          final ok = await _bridge.speakOfflineSystemTts(
-            text: text,
-            langTag: hasDevanagari ? 'hi-IN' : 'en-IN',
-            speed: speed,
-          );
+          final ok = await _bridge
+              .speakOfflineSystemTts(
+                text: text,
+                langTag: hasDevanagari ? 'hi-IN' : 'en-IN',
+                speed: speed,
+              )
+              .timeout(const Duration(seconds: 15), onTimeout: () => false);
           if (ok) {
             const label = 'Device Offline Voice';
             activeEngineLabel.value = label;

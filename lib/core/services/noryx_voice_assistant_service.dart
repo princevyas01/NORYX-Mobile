@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
 import '../models/noryx_state.dart';
@@ -34,12 +35,199 @@ class PendingVoiceCall {
   final bool directCallEligible;
 }
 
+/// Reusable isolate holding a loaded Whisper ONNX recognizer with bounded idle
+/// auto-unload so consecutive commands & call confirmations respond fast without
+/// keeping Whisper resident when idle.
+class _WarmWhisperWorker {
+  Isolate? _isolate;
+  SendPort? _commands;
+  ReceivePort? _events;
+  StreamSubscription<Object?>? _eventSub;
+  Completer<void>? _ready;
+  Completer<String>? _pendingDecode;
+  String? _loadedKey;
+  Timer? _idleTimer;
+  static const Duration _idleUnloadAfter = Duration(seconds: 45);
+
+  bool get isLoaded => _isolate != null && _commands != null;
+
+  Future<String> transcribe({
+    required String encoder,
+    required String decoder,
+    required String tokens,
+    required Float32List samples,
+  }) async {
+    _idleTimer?.cancel();
+    final key = '$encoder|$decoder|$tokens';
+    if (_loadedKey != key || !isLoaded) {
+      await unload();
+      await _spawn(encoder: encoder, decoder: decoder, tokens: tokens, key: key);
+    }
+    final cmd = _commands;
+    if (cmd == null) {
+      throw StateError('Whisper worker failed to initialize.');
+    }
+    final completer = Completer<String>();
+    _pendingDecode = completer;
+    cmd.send({'type': 'decode', 'samples': samples});
+    try {
+      return await completer.future.timeout(const Duration(seconds: 45));
+    } finally {
+      _pendingDecode = null;
+      _idleTimer?.cancel();
+      _idleTimer = Timer(_idleUnloadAfter, () {
+        unawaited(unload());
+      });
+    }
+  }
+
+  Future<void> _spawn({
+    required String encoder,
+    required String decoder,
+    required String tokens,
+    required String key,
+  }) async {
+    final events = ReceivePort();
+    _events = events;
+    _ready = Completer<void>();
+    _eventSub = events.listen((msg) {
+      if (msg == null) {
+        if (!(_ready?.isCompleted ?? true)) {
+          _ready!.completeError(StateError('Whisper isolate exited unexpectedly.'));
+        }
+        if (!(_pendingDecode?.isCompleted ?? true)) {
+          _pendingDecode!.completeError(StateError('Whisper isolate exited during transcription.'));
+        }
+        return;
+      }
+      if (msg is List && msg.length >= 2) {
+        final err = StateError('Whisper isolate error: ${msg.join(' ')}');
+        if (!(_ready?.isCompleted ?? true)) {
+          _ready!.completeError(err);
+        } else if (!(_pendingDecode?.isCompleted ?? true)) {
+          _pendingDecode!.completeError(err);
+        }
+        return;
+      }
+      if (msg is! Map) return;
+      switch (msg['type']) {
+        case 'ready':
+          _commands = msg['commandPort'] as SendPort?;
+          _loadedKey = key;
+          if (!(_ready?.isCompleted ?? true)) _ready!.complete();
+          break;
+        case 'result':
+          if (!(_pendingDecode?.isCompleted ?? true)) {
+            _pendingDecode!.complete('${msg['text'] ?? ''}');
+          }
+          break;
+        case 'error':
+          final err = StateError('${msg['message'] ?? 'Whisper error'}');
+          if (!(_ready?.isCompleted ?? true)) {
+            _ready!.completeError(err);
+          } else if (!(_pendingDecode?.isCompleted ?? true)) {
+            _pendingDecode!.completeError(err);
+          }
+          break;
+      }
+    });
+    _isolate = await Isolate.spawn<Map<String, Object?>>(
+      _whisperWorkerMain,
+      {
+        'events': events.sendPort,
+        'encoder': encoder,
+        'decoder': decoder,
+        'tokens': tokens,
+      },
+      onError: events.sendPort,
+      onExit: events.sendPort,
+      debugName: 'NORYX-Whisper',
+    );
+    await _ready!.future.timeout(const Duration(seconds: 30));
+  }
+
+  Future<void> unload() async {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    final cmd = _commands;
+    _commands = null;
+    _loadedKey = null;
+    if (cmd != null) {
+      try { cmd.send('stop'); } catch (_) {}
+    }
+    final iso = _isolate;
+    _isolate = null;
+    if (iso != null) {
+      iso.kill(priority: Isolate.immediate);
+    }
+    await _eventSub?.cancel();
+    _eventSub = null;
+    _events?.close();
+    _events = null;
+    if (!(_pendingDecode?.isCompleted ?? true)) {
+      _pendingDecode!.completeError(StateError('Whisper unloaded.'));
+    }
+    _pendingDecode = null;
+    _ready = null;
+  }
+}
+
+Future<void> _whisperWorkerMain(Map<String, Object?> args) async {
+  final events = args['events'] as SendPort;
+  final commands = ReceivePort();
+  sherpa.OfflineRecognizer? recognizer;
+  try {
+    await sherpa.initBindingsAsync();
+    recognizer = sherpa.OfflineRecognizer(
+      sherpa.OfflineRecognizerConfig(
+        model: sherpa.OfflineModelConfig(
+          whisper: sherpa.OfflineWhisperModelConfig(
+            encoder: args['encoder']! as String,
+            decoder: args['decoder']! as String,
+            language: '',
+            task: 'transcribe',
+          ),
+          tokens: args['tokens']! as String,
+          modelType: 'whisper',
+          numThreads: 2,
+          provider: 'cpu',
+        ),
+      ),
+    );
+    events.send({'type': 'ready', 'commandPort': commands.sendPort});
+    await for (final msg in commands) {
+      if (msg == 'stop') break;
+      if (msg is! Map || msg['type'] != 'decode') continue;
+      final samples = msg['samples'];
+      if (samples is! Float32List || samples.isEmpty) {
+        events.send({'type': 'result', 'text': ''});
+        continue;
+      }
+      final stream = recognizer.createStream();
+      try {
+        stream.acceptWaveform(samples: samples, sampleRate: 16000);
+        recognizer.decode(stream);
+        events.send({'type': 'result', 'text': recognizer.getResult(stream).text.trim()});
+      } catch (e) {
+        events.send({'type': 'error', 'message': '$e'});
+      } finally {
+        stream.free();
+      }
+    }
+  } catch (e) {
+    events.send({'type': 'error', 'message': '$e'});
+  } finally {
+    try { recognizer?.free(); } catch (_) {}
+    commands.close();
+  }
+}
+
 /// End-to-end user-armed local voice assistant loop:
 ///   STOPPED -> ARMED (tiny KWS only, Hey NORYX) ->
 ///   WAKE_DETECTED (lock-screen golden particle entity!) ->
 ///   CAPTURING_COMMAND (up to 6s, auto-stops on silence) ->
 ///   VERIFYING_OWNER (real WeSpeaker/3D-Speaker ONNX cosine match if enrolled) ->
-///   RECOGNISING_SPEECH (real Whisper Tiny/Base int8 offline ASR) ->
+///   RECOGNISING_SPEECH (warm Whisper Tiny/Base int8 offline ASR w/ 45s idle unload) ->
 ///   EXECUTING (smart normalized ActionRouter, Quick Contacts FIRST, or local Qwen2.5 LLM) ->
 ///   [IF CALL: verbal "Yes / No" confirmation -> direct ACTION_CALL when permitted!] ->
 ///   SPEAKING (Kokoro/Piper + bundled lexicon-en-us.txt, or strictly-offline Android TTS fallback) ->
@@ -52,6 +240,7 @@ class NoryxVoiceAssistantService {
   final OwnerVoiceService _ownerVoice = OwnerVoiceService.instance;
   final NoryxTtsService _tts = NoryxTtsService.instance;
   final ActionRouter _router = ActionRouter();
+  final _WarmWhisperWorker _whisper = _WarmWhisperWorker();
 
   final ValueNotifier<AssistantHoloState> holoState =
       ValueNotifier<AssistantHoloState>(AssistantHoloState.idle);
@@ -75,17 +264,20 @@ class NoryxVoiceAssistantService {
 
   bool _capturingCommand = false;
   bool _capturingEnrollmentSample = false;
+  void Function(Float32List samples)? _activeSampleCallback;
   bool _awaitingCallReply = false;
   DateTime? _suppressKwsUntil;
+  DateTime? _lastTempCaptureStoppedAt;
   final List<double> _cmdBuffer = [];
   DateTime? _cmdStartedAt;
   DateTime? _lastSpeechAt;
   bool _heardSpeechInCmd = false;
   bool _processingTurn = false;
+  int _armedFrameCount = 0;
 
   static const int _sampleRate = 16000;
   static const int _maxCmdSamples = _sampleRate * 6;
-  static const double _speechRmsThreshold = 0.012;
+  static const double _speechRmsThreshold = 0.011;
 
   /// Arms continuous user-visible foreground listening for "Hey NORYX".
   Future<void> armWakeAssistant() async {
@@ -100,11 +292,20 @@ class NoryxVoiceAssistantService {
     }
 
     _kwsLease = lease;
-    final worker = SherpaKwsWorker(maxOutstandingFrames: 6, stopOnWake: false);
+    final worker = SherpaKwsWorker(maxOutstandingFrames: 12, stopOnWake: false);
     _kwsWorker = worker;
-    await worker.start(pack);
+    try {
+      await worker.start(pack);
+    } catch (_) {
+      _kwsWorker = null;
+      _kwsLease = null;
+      await worker.dispose();
+      await lease.close();
+      rethrow;
+    }
 
-    final captureId = 'wake-${DateTime.now().microsecondsSinceEpoch}';
+    _armedFrameCount = 0;
+    final captureId = 'wake_${DateTime.now().microsecondsSinceEpoch}';
     _activeCaptureId = captureId;
 
     _kwsSub = worker.detections.listen(
@@ -123,13 +324,20 @@ class NoryxVoiceAssistantService {
       },
     );
 
-    await _bridge.startVoiceCapture(captureId: captureId);
+    try {
+      await _bridge.startVoiceCapture(captureId: captureId);
+    } catch (_) {
+      await stop();
+      rethrow;
+    }
     isArmed.value = true;
     holoState.value = AssistantHoloState.listening;
-    statusText.value = 'Armed · say "Hey NORYX" (runs even when locked)';
+    statusText.value = 'Arming microphone… say "Hey NORYX"';
   }
 
-  /// Records a single voice sample in-memory (works even when KWS is NOT downloaded!).
+  /// Records a single voice sample in-memory (works both when armed AND when
+  /// KWS is NOT downloaded!). Properly surfaces native errors and retries
+  /// cleanly if a prior AudioRecord reader thread is still exiting.
   Future<Float32List> captureSingleUtterance({
     Duration duration = const Duration(seconds: 4),
     bool stopOnSilence = false,
@@ -143,12 +351,24 @@ class NoryxVoiceAssistantService {
     final startedAt = DateTime.now();
     var heardSpeech = false;
     var lastSpeech = startedAt;
+    var sawCaptureActive = alreadyArmed;
 
-    void finish() {
+    void finish([Float32List? override]) {
       if (!completer.isCompleted) {
         _capturingEnrollmentSample = false;
-        completer.complete(Float32List.fromList(_cmdBuffer));
+        _activeSampleCallback = null;
+        final result = override ?? Float32List.fromList(_cmdBuffer);
         _cmdBuffer.clear();
+        completer.complete(result);
+      }
+    }
+
+    void fail(Object error) {
+      if (!completer.isCompleted) {
+        _capturingEnrollmentSample = false;
+        _activeSampleCallback = null;
+        _cmdBuffer.clear();
+        completer.completeError(error);
       }
     }
 
@@ -172,32 +392,123 @@ class NoryxVoiceAssistantService {
       }
     }
 
+    _activeSampleCallback = consumeSamples;
+
     try {
       if (!alreadyArmed) {
-        tempCaptureId = 'ptt-${DateTime.now().microsecondsSinceEpoch}';
-        tempSub = _bridge.voiceCaptureEvents.listen((event) {
-          if (event is! Map || event['type'] != 'audio') return;
-          final frame = VoiceAudioFrame.fromEvent(event);
-          consumeSamples(decodePcm16Le(frame.pcm16));
-        });
-        await _bridge.startVoiceCapture(captureId: tempCaptureId);
+        // Give a just-finished AudioRecord thread a brief head start to exit
+        // before requesting a new session so rapid mic taps don't bounce off
+        // CAPTURE_STOP_IN_PROGRESS.
+        final lastStop = _lastTempCaptureStoppedAt;
+        if (lastStop != null) {
+          final gapMs = DateTime.now().difference(lastStop).inMilliseconds;
+          if (gapMs < 250) {
+            await Future<void>.delayed(Duration(milliseconds: 250 - gapMs));
+          }
+        }
+
+        var retryStopped = Completer<void>();
+        var currentId = 'ptt_${DateTime.now().microsecondsSinceEpoch}';
+        tempCaptureId = currentId;
+
+        tempSub = _bridge.voiceCaptureEvents.listen(
+          (event) {
+            if (event is! Map) return;
+            final evId = event['captureId'];
+            final type = event['type'];
+            if (type == 'status') {
+              final st = event['status'];
+              if (st == 'capturing' && (evId == null || evId == currentId)) {
+                sawCaptureActive = true;
+                if (stopOnSilence) {
+                  statusText.value = 'Listening… speak your command';
+                }
+              } else if (st == 'stopped' && !sawCaptureActive && !retryStopped.isCompleted) {
+                retryStopped.complete();
+              }
+              return;
+            }
+            if (type == 'error') {
+              final code = '${event['code'] ?? 'AUDIO_ERROR'}';
+              final msg = '${event['message'] ?? code}';
+              if ((code == 'CAPTURE_STOP_IN_PROGRESS' ||
+                      code == 'PREVIOUS_CAPTURE_STOP_UNCONFIRMED') &&
+                  !sawCaptureActive &&
+                  !retryStopped.isCompleted) {
+                retryStopped.complete();
+                return;
+              }
+              fail(StateError('$msg ($code)'));
+              return;
+            }
+            if (type != 'audio') return;
+            if (evId != null && evId != currentId) return;
+            sawCaptureActive = true;
+            final frame = VoiceAudioFrame.fromEvent(event);
+            consumeSamples(decodePcm16Le(frame.pcm16));
+          },
+          onError: (Object err) => fail(StateError('Microphone stream error: $err')),
+        );
+
+        await _bridge.startVoiceCapture(captureId: currentId);
+
+        // If the previous reader was still releasing when we tapped mic,
+        // wait briefly and retry start with a fresh captureId.
+        var retries = 0;
+        while (!sawCaptureActive && !completer.isCompleted && retries < 2) {
+          await Future.any([
+            retryStopped.future,
+            Future<void>.delayed(const Duration(milliseconds: 500)),
+          ]);
+          if (sawCaptureActive || completer.isCompleted || !retryStopped.isCompleted) {
+            break;
+          }
+          retries++;
+          retryStopped = Completer<void>();
+          currentId = 'ptt_${DateTime.now().microsecondsSinceEpoch}_$retries';
+          tempCaptureId = currentId;
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          await _bridge.startVoiceCapture(captureId: currentId);
+        }
       }
       return await completer.future;
     } finally {
       timer.cancel();
       _capturingEnrollmentSample = false;
+      _activeSampleCallback = null;
       audioEnergy.value = 0.0;
       if (tempCaptureId != null) {
         try { await _bridge.stopVoiceCapture(captureId: tempCaptureId); } catch (_) {}
+        _lastTempCaptureStoppedAt = DateTime.now();
       }
       await tempSub?.cancel();
     }
+  }
+
+  /// Releases the warm Whisper isolate immediately (called on memory pressure / background).
+  Future<void> releaseIdleModels() => _whisper.unload();
+
+  Future<bool> _ensureMicAndNotificationPermissions() async {
+    var mic = await Permission.microphone.status;
+    if (!mic.isGranted) mic = await Permission.microphone.request();
+    var notif = await Permission.notification.status;
+    if (!notif.isGranted) notif = await Permission.notification.request();
+    if (!mic.isGranted || !notif.isGranted) {
+      const msg = 'Grant Microphone and Notifications first in Permissions.';
+      holoState.value = AssistantHoloState.error;
+      statusText.value = msg;
+      lastReply.value = msg;
+      return false;
+    }
+    return true;
   }
 
   /// Manually opens the golden particle entity & runs ONE voice turn
   /// (works both when armed AND without requiring the KWS model pack!).
   Future<void> triggerManualWakeTurn() async {
     if (_processingTurn || _capturingCommand) return;
+    final permitted = await _ensureMicAndNotificationPermissions();
+    if (!permitted) return;
     if (isArmed.value) {
       await _onWakeDetected('PUSH_TO_TALK');
       return;
@@ -284,19 +595,40 @@ class NoryxVoiceAssistantService {
     if (event is! Map) return;
     if (event['captureId'] != null && event['captureId'] != captureId) return;
     final type = event['type'];
-    if (type == 'status' && event['status'] == 'stopped' && isArmed.value) {
+    if (type == 'status') {
+      final st = event['status'];
+      if (st == 'capturing' && isArmed.value && !_processingTurn && !_capturingCommand) {
+        statusText.value = 'Armed · mic live · say "Hey NORYX"';
+      } else if (st == 'stopped' && isArmed.value) {
+        unawaited(stop());
+      }
+      return;
+    }
+    if (type == 'error') {
+      final code = '${event['code'] ?? 'AUDIO_ERROR'}';
+      final msg = '${event['message'] ?? code}';
+      statusText.value = 'Microphone error: $msg ($code)';
+      holoState.value = AssistantHoloState.error;
       unawaited(stop());
       return;
     }
     if (type != 'audio') return;
     final frame = VoiceAudioFrame.fromEvent(event);
     final samples = decodePcm16Le(frame.pcm16);
-    final rms = _updateAudioEnergy(samples);
+    _armedFrameCount++;
 
     if (_capturingEnrollmentSample) {
-      _cmdBuffer.addAll(samples);
+      final cb = _activeSampleCallback;
+      if (cb != null) {
+        cb(samples);
+      } else {
+        _updateAudioEnergy(samples);
+        _cmdBuffer.addAll(samples);
+      }
       return;
     }
+
+    final rms = _updateAudioEnergy(samples);
 
     if (_tts.isSpeaking.value) {
       // Echo suppression: never feed our own TTS voice into KWS or command buffer.
@@ -331,10 +663,15 @@ class NoryxVoiceAssistantService {
     final suppress = _suppressKwsUntil;
     if (suppress != null && DateTime.now().isBefore(suppress)) return;
 
-    if (!_processingTurn && worker.isRunning && worker.pendingFrames < 4) {
+    if (!_processingTurn && worker.isRunning && worker.pendingFrames < 10) {
       try {
         worker.addPcm(samples);
-      } catch (_) {}
+      } catch (e) {
+        statusText.value = 'Wake engine backpressure: $e';
+      }
+    }
+    if (_armedFrameCount == 1 && isArmed.value && !_processingTurn) {
+      statusText.value = 'Armed · mic live · say "Hey NORYX"';
     }
   }
 
@@ -384,7 +721,6 @@ class NoryxVoiceAssistantService {
     try {
       final outcome = await _evaluateCommandAudio(audio16k, speakReply: true);
       if (outcome.callPrompt != null && isArmed.value) {
-        // Automatically listen for verbal "Yes" / "No" confirmation!
         _awaitingCallReply = true;
         _cmdBuffer.clear();
         _heardSpeechInCmd = false;
@@ -393,7 +729,7 @@ class NoryxVoiceAssistantService {
         _capturingCommand = true;
         holoState.value = AssistantHoloState.capturingCommand;
         statusText.value = 'Say "Yes" to call ${outcome.callPrompt!.selected.name}, or "No" to cancel.';
-        return; // keep _processingTurn = true during confirmation window
+        return;
       }
     } finally {
       audio16k.fillRange(0, audio16k.length, 0);
@@ -404,7 +740,7 @@ class NoryxVoiceAssistantService {
           await Future<void>.delayed(const Duration(milliseconds: 1200));
           if (isArmed.value && !_processingTurn) {
             holoState.value = AssistantHoloState.listening;
-            statusText.value = 'Armed · say "Hey NORYX"';
+            statusText.value = 'Armed · mic live · say "Hey NORYX"';
           }
         }
       }
@@ -421,7 +757,7 @@ class NoryxVoiceAssistantService {
         if (!check.accepted) {
           pendingCall.value = null;
           await _router.cancelCall(pending.request, principal: ActionPrincipal.interactiveUi);
-          final msg = 'Owner voice not recognized. Call cancelled.';
+          const msg = 'Owner voice not recognized. Call cancelled.';
           statusText.value = msg;
           lastReply.value = msg;
           holoState.value = AssistantHoloState.error;
@@ -435,7 +771,7 @@ class NoryxVoiceAssistantService {
         return;
       }
       final trimmed = _trimCommandAudio(audio16k);
-      final answer = await _transcribeWhisper(
+      final answer = await _whisper.transcribe(
         encoder: asrFiles.encoder,
         decoder: asrFiles.decoder,
         tokens: asrFiles.tokens,
@@ -462,7 +798,7 @@ class NoryxVoiceAssistantService {
         await Future<void>.delayed(const Duration(milliseconds: 1200));
         if (isArmed.value && !_processingTurn) {
           holoState.value = AssistantHoloState.listening;
-          statusText.value = 'Armed · say "Hey NORYX"';
+          statusText.value = 'Armed · mic live · say "Hey NORYX"';
         }
       }
     }
@@ -470,7 +806,7 @@ class NoryxVoiceAssistantService {
 
   Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
       _evaluateCommandAudio(Float32List audio16k, {required bool speakReply}) async {
-    // 1. Owner voice check (personalization / low-trust gate when enrolled)
+    // 1. Owner voice check (personalization gate when enrolled)
     final enrolled = await _ownerVoice.hasEnrolledProfile();
     if (requireOwnerVoice && enrolled) {
       holoState.value = AssistantHoloState.verifyingOwner;
@@ -478,10 +814,12 @@ class NoryxVoiceAssistantService {
       final check = await _ownerVoice.verifyAudio(audio16k);
       if (!check.accepted) {
         holoState.value = AssistantHoloState.error;
-        final msg = 'Owner voice not recognized (${check.score.toStringAsFixed(2)}).';
+        final msg = check.score <= 0
+            ? check.reason
+            : 'Owner voice not recognized (${check.score.toStringAsFixed(2)}).';
         statusText.value = msg;
         lastReply.value = msg;
-        if (speakReply) await _speakGuarded('Owner voice not recognized.');
+        if (speakReply) await _speakGuarded(msg);
         return (transcript: '', reply: msg, callPrompt: null);
       }
     }
@@ -509,7 +847,7 @@ class NoryxVoiceAssistantService {
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
-    final rawTranscript = await _transcribeWhisper(
+    final rawTranscript = await _whisper.transcribe(
       encoder: asrFiles.encoder,
       decoder: asrFiles.decoder,
       tokens: asrFiles.tokens,
@@ -605,41 +943,6 @@ class NoryxVoiceAssistantService {
     return null;
   }
 
-  Future<String> _transcribeWhisper({
-    required String encoder,
-    required String decoder,
-    required String tokens,
-    required Float32List samples,
-  }) =>
-      Isolate.run<String>(() async {
-        await sherpa.initBindingsAsync();
-        final recognizer = sherpa.OfflineRecognizer(
-          sherpa.OfflineRecognizerConfig(
-            model: sherpa.OfflineModelConfig(
-              whisper: sherpa.OfflineWhisperModelConfig(
-                encoder: encoder,
-                decoder: decoder,
-                language: '',
-                task: 'transcribe',
-              ),
-              tokens: tokens,
-              modelType: 'whisper',
-              numThreads: 2,
-              provider: 'cpu',
-            ),
-          ),
-        );
-        final stream = recognizer.createStream();
-        try {
-          stream.acceptWaveform(samples: samples, sampleRate: _sampleRate);
-          recognizer.decode(stream);
-          return recognizer.getResult(stream).text.trim();
-        } finally {
-          stream.free();
-          recognizer.free();
-        }
-      });
-
   Future<void> dismissOverlay() async {
     overlayOpen.value = false;
     try { await _bridge.dismissWakeOverlay(); } catch (_) {}
@@ -648,8 +951,11 @@ class NoryxVoiceAssistantService {
   Future<void> stop() async {
     isArmed.value = false;
     _capturingCommand = false;
+    _capturingEnrollmentSample = false;
+    _activeSampleCallback = null;
     _awaitingCallReply = false;
     _processingTurn = false;
+    _armedFrameCount = 0;
     pendingCall.value = null;
     _cmdBuffer.clear();
     audioEnergy.value = 0.0;
@@ -660,8 +966,10 @@ class NoryxVoiceAssistantService {
     _activeCaptureId = null;
     if (captureId != null) {
       try { await _bridge.stopVoiceCapture(captureId: captureId); } catch (_) {}
+      _lastTempCaptureStoppedAt = DateTime.now();
     }
     await _tts.stop();
+    await _whisper.unload();
     await _audioSub?.cancel();
     _audioSub = null;
     await _kwsSub?.cancel();

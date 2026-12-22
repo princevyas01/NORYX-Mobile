@@ -3,17 +3,35 @@ import 'package:flutter/material.dart';
 import '../../core/services/noryx_tts_service.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
-import 'noryx_holo_controller.dart';
 import 'noryx_holo_entity.dart';
 
 /// Full-screen lock-screen wake overlay displaying the exact j2.0 golden
 /// holographic particle entity over a pure obsidian canvas.
-class WakeOverlayScreen extends StatelessWidget {
+class WakeOverlayScreen extends StatefulWidget {
   const WakeOverlayScreen({super.key});
 
   @override
+  State<WakeOverlayScreen> createState() => _WakeOverlayScreenState();
+}
+
+class _WakeOverlayScreenState extends State<WakeOverlayScreen> {
+  final _voice = NoryxVoiceAssistantService.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _voice.overlayOpen.value = true;
+  }
+
+  @override
+  void dispose() {
+    _voice.overlayOpen.value = false;
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final voice = NoryxVoiceAssistantService.instance;
+    final voice = _voice;
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
@@ -59,16 +77,10 @@ class WakeOverlayScreen extends StatelessWidget {
                 ],
               ),
               const Spacer(),
-              ValueListenableBuilder<AssistantHoloState>(
-                valueListenable: voice.holoState,
-                builder: (_, st, _) => ValueListenableBuilder<double>(
-                  valueListenable: voice.audioEnergy,
-                  builder: (_, energy, _) => NoryxHoloEntity(
-                    size: 290,
-                    state: st,
-                    audioEnergy: energy,
-                  ),
-                ),
+              NoryxHoloEntity(
+                size: 290,
+                stateListenable: voice.holoState,
+                energyListenable: voice.audioEnergy,
               ),
               const SizedBox(height: 24),
               ValueListenableBuilder<String>(
@@ -103,7 +115,7 @@ class WakeOverlayScreen extends StatelessWidget {
                     : Text(
                         reply,
                         textAlign: TextAlign.center,
-                        style: const TextStyle(color: NoryxTheme.cyan, fontSize: 13, height: 1.4),
+                        style: const TextStyle(color: NoryxTheme.solarGold, fontSize: 13, height: 1.4),
                       ),
               ),
               ValueListenableBuilder<PendingVoiceCall?>(
@@ -132,6 +144,10 @@ class WakeOverlayScreen extends StatelessWidget {
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             OutlinedButton(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: const BorderSide(color: Colors.white30),
+                              ),
                               onPressed: () => voice.resolvePendingCall(confirmed: false),
                               child: const Text('Cancel'),
                             ),
@@ -159,11 +175,19 @@ class WakeOverlayScreen extends StatelessWidget {
                 alignment: WrapAlignment.center,
                 children: [
                   FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: NoryxTheme.solarGold,
+                      foregroundColor: NoryxTheme.ink,
+                    ),
                     onPressed: () => voice.triggerManualWakeTurn(),
                     icon: const Icon(Icons.mic),
                     label: const Text('Speak again'),
                   ),
                   OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.redAccent,
+                      side: const BorderSide(color: Colors.redAccent),
+                    ),
                     onPressed: () async {
                       await voice.stop();
                       if (context.mounted) Navigator.of(context).pop();

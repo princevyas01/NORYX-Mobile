@@ -1,8 +1,30 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models/local_runtime_policy.dart';
 import '../models/noryx_state.dart';
+
+/// Minimal key-value storage seam so preference recovery is unit-testable.
+abstract interface class KeyValueStorage {
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+  Future<void> delete(String key);
+}
+
+class _FlutterSecureKeyValueStorage implements KeyValueStorage {
+  _FlutterSecureKeyValueStorage() : _storage = const FlutterSecureStorage();
+  final FlutterSecureStorage _storage;
+
+  @override
+  Future<String?> read(String key) => _storage.read(key: key);
+
+  @override
+  Future<void> write(String key, String value) => _storage.write(key: key, value: value);
+
+  @override
+  Future<void> delete(String key) => _storage.delete(key: key);
+}
 
 class LocalRuntimeConfig {
   const LocalRuntimeConfig({
@@ -49,9 +71,18 @@ class LocalRuntimeConfig {
 }
 
 /// Stores local inference preferences on-device. No network access is involved.
+///
+/// Recovers cleanly if Android Keystore / FlutterSecureStorage throws a corrupt
+/// ciphertext error (e.g. `IllegalArgumentException: bad base-64`) by deleting
+/// ONLY the unreadable non-secret preference key and falling back to safe defaults,
+/// so Model Manager, ASR, TTS, and Assistant never hang or fail to load.
 class LocalRuntimePreferences {
-  LocalRuntimePreferences._();
-  static final instance = LocalRuntimePreferences._();
+  LocalRuntimePreferences._(this._storage);
+
+  /// Isolated constructor for unit tests verifying corrupt-storage recovery.
+  LocalRuntimePreferences.forTesting(KeyValueStorage storage) : _storage = storage;
+
+  static final instance = LocalRuntimePreferences._(_FlutterSecureKeyValueStorage());
 
   static const _contextKey = 'local_runtime_context_size';
   static const _threadsKey = 'local_runtime_threads';
@@ -59,25 +90,87 @@ class LocalRuntimePreferences {
   static const _gpuKey = 'local_runtime_gpu_mode';
   static const _selectedModelKey = 'local_runtime_selected_model_path';
 
-  final FlutterSecureStorage _storage = FlutterSecureStorage();
+  final KeyValueStorage _storage;
   final ValueNotifier<String?> selectedModelPathListenable = ValueNotifier<String?>(null);
 
-  Future<LocalRuntimeConfig> read() async {
-    final context = int.tryParse((await _storage.read(key: _contextKey)) ?? '2048');
-    final threads = int.tryParse((await _storage.read(key: _threadsKey)) ?? '0');
-    final tokens = int.tryParse((await _storage.read(key: _tokensKey)) ?? '384');
-    return LocalRuntimeConfig(
+  LocalRuntimeConfig? _cachedConfig;
+  String? _cachedSelectedModelPath;
+  bool _selectedModelLoaded = false;
+  final Map<ModelRole, String?> _cachedRoleModels = {};
+
+  /// Last non-fatal storage recovery warning (shown transparently in Model Manager).
+  String? lastStorageWarning;
+
+  void _invalidateMemoryCache() {
+    _cachedConfig = null;
+    _cachedSelectedModelPath = null;
+    _selectedModelLoaded = false;
+    _cachedRoleModels.clear();
+  }
+
+  Future<String?> _safeRead(String key) async {
+    try {
+      return await _storage.read(key);
+    } on PlatformException catch (error) {
+      final msg = '${error.code}: ${error.message ?? ''}';
+      lastStorageWarning = 'Recovered unreadable local preference "$key" ($msg). Default restored.';
+      try {
+        await _storage.delete(key);
+      } catch (_) {
+        // Best-effort cleanup; never block UI or voice pipeline on a bad key.
+      }
+      return null;
+    } on FormatException catch (error) {
+      lastStorageWarning = 'Recovered malformed local preference "$key" (${error.message}). Default restored.';
+      try {
+        await _storage.delete(key);
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  Future<void> _safeWrite(String key, String value) async {
+    try {
+      await _storage.write(key, value);
+    } on PlatformException {
+      // One retry after deleting the potentially corrupted entry.
+      try {
+        await _storage.delete(key);
+      } catch (_) {}
+      await _storage.write(key, value);
+    }
+  }
+
+  Future<void> _safeDelete(String key) async {
+    try {
+      await _storage.delete(key);
+    } on PlatformException {
+      // Key is already missing or unreadable.
+    }
+  }
+
+  Future<LocalRuntimeConfig> read({bool forceRefresh = false}) async {
+    if (!forceRefresh && _cachedConfig != null) return _cachedConfig!;
+    final context = int.tryParse((await _safeRead(_contextKey)) ?? '2048');
+    final threads = int.tryParse((await _safeRead(_threadsKey)) ?? '0');
+    final tokens = int.tryParse((await _safeRead(_tokensKey)) ?? '384');
+    final config = LocalRuntimeConfig(
       contextSize: context ?? 2048,
       threadCount: threads ?? 0,
       maxTokens: tokens ?? 384,
       gpuMode: GpuMode.cpuOnly,
     ).validated();
+    _cachedConfig = config;
+    return config;
   }
 
-  Future<String?> readSelectedModelPath() async {
-    final value = await _storage.read(key: _selectedModelKey);
+  Future<String?> readSelectedModelPath({bool forceRefresh = false}) async {
+    if (!forceRefresh && _selectedModelLoaded) return _cachedSelectedModelPath;
+    final value = await _safeRead(_selectedModelKey);
     final path = value?.trim();
     final result = path == null || path.isEmpty ? null : path;
+    _cachedSelectedModelPath = result;
+    _selectedModelLoaded = true;
     selectedModelPathListenable.value = result;
     return result;
   }
@@ -85,21 +178,30 @@ class LocalRuntimePreferences {
   Future<void> selectModelPath(String path) async {
     final normalized = path.trim();
     if (normalized.isEmpty) throw ArgumentError('A model path cannot be empty.');
-    await _storage.write(key: _selectedModelKey, value: normalized);
+    await _safeWrite(_selectedModelKey, normalized);
+    _cachedSelectedModelPath = normalized;
+    _selectedModelLoaded = true;
     selectedModelPathListenable.value = normalized;
   }
 
   Future<void> clearSelectedModelPath() async {
-    await _storage.delete(key: _selectedModelKey);
+    await _safeDelete(_selectedModelKey);
+    _cachedSelectedModelPath = null;
+    _selectedModelLoaded = true;
     selectedModelPathListenable.value = null;
   }
 
   String _roleKey(ModelRole role) => 'local_runtime_selected_role_${role.name}';
 
-  Future<String?> readSelectedRoleModel(ModelRole role) async {
-    if (role == ModelRole.llm) return readSelectedModelPath();
-    final value = (await _storage.read(key: _roleKey(role)))?.trim();
-    return value == null || value.isEmpty ? null : value;
+  Future<String?> readSelectedRoleModel(ModelRole role, {bool forceRefresh = false}) async {
+    if (role == ModelRole.llm) return readSelectedModelPath(forceRefresh: forceRefresh);
+    if (!forceRefresh && _cachedRoleModels.containsKey(role)) {
+      return _cachedRoleModels[role];
+    }
+    final value = (await _safeRead(_roleKey(role)))?.trim();
+    final result = value == null || value.isEmpty ? null : value;
+    _cachedRoleModels[role] = result;
+    return result;
   }
 
   Future<void> selectRoleModel(ModelRole role, String id) async {
@@ -109,22 +211,34 @@ class LocalRuntimePreferences {
       await selectModelPath(normalized);
       return;
     }
-    await _storage.write(key: _roleKey(role), value: normalized);
+    await _safeWrite(_roleKey(role), normalized);
+    _cachedRoleModels[role] = normalized;
   }
 
-  Future<void> clearSelectedRoleModel(ModelRole role) {
-    if (role == ModelRole.llm) return clearSelectedModelPath();
-    return _storage.delete(key: _roleKey(role));
+  Future<void> clearSelectedRoleModel(ModelRole role) async {
+    if (role == ModelRole.llm) {
+      await clearSelectedModelPath();
+      return;
+    }
+    await _safeDelete(_roleKey(role));
+    _cachedRoleModels[role] = null;
   }
 
   Future<void> save(LocalRuntimeConfig config) async {
     final value = config.validated();
-    await _storage.write(key: _contextKey, value: '${value.contextSize}');
-    await _storage.write(key: _threadsKey, value: '${value.threadCount}');
-    await _storage.write(key: _tokensKey, value: '${value.maxTokens}');
-    await _storage.write(
-      key: _gpuKey,
-      value: value.gpuMode == GpuMode.cpuOnly ? 'cpu' : 'auto',
+    await _safeWrite(_contextKey, '${value.contextSize}');
+    await _safeWrite(_threadsKey, '${value.threadCount}');
+    await _safeWrite(_tokensKey, '${value.maxTokens}');
+    await _safeWrite(
+      _gpuKey,
+      value.gpuMode == GpuMode.cpuOnly ? 'cpu' : 'auto',
     );
+    _cachedConfig = value;
+  }
+
+  /// Drops cached values so tests or manual refreshes re-read from storage.
+  void clearMemoryCache() {
+    _invalidateMemoryCache();
+    lastStorageWarning = null;
   }
 }

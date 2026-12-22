@@ -17,6 +17,8 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.ContactsContract
@@ -115,6 +117,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "startVoiceCapture" -> startVoiceCapture(call, result)
                     "stopVoiceCapture" -> stopVoiceCapture(call, result)
                     "playPcm" -> playPcm(call, result)
+                    "playPcm16" -> playPcm16(call, result)
                     "stopPcm" -> {
                         pcmPlayback.close()
                         runCatching { offlineTts?.stop() }
@@ -444,6 +447,28 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun playPcm16(call: MethodCall, result: MethodChannel.Result) {
+        val pcm16 = call.argument<ByteArray>("pcm16") ?: return result.success(null)
+        val rate = call.argument<Number>("sampleRate")?.toInt() ?: 22050
+        if (pcm16.size < 2) return result.success(null)
+        ttsExecutor.execute {
+            try {
+                val sampleCount = pcm16.size / 2
+                val floats = FloatArray(sampleCount)
+                for (i in 0 until sampleCount) {
+                    val lo = pcm16[i * 2].toInt() and 0xFF
+                    val hi = pcm16[i * 2 + 1].toInt()
+                    val s = (hi shl 8) or lo
+                    floats[i] = (s / 32768f).coerceIn(-1f, 1f)
+                }
+                pcmPlayback.play(SynthesizedSpeech(floats, rate))
+                runOnUiThread { result.success(null) }
+            } catch (e: Exception) {
+                runOnUiThread { result.error("TTS_PLAY_FAILED", e.message ?: e.javaClass.simpleName, null) }
+            }
+        }
+    }
+
     private fun playPcm(call: MethodCall, result: MethodChannel.Result) {
         val raw = call.argument<List<*>>("samples") ?: return result.success(null)
         val rate = call.argument<Number>("sampleRate")?.toInt() ?: 22050
@@ -490,13 +515,28 @@ class MainActivity : FlutterFragmentActivity() {
             runCatching { tts.voice = offlineVoice }
             runCatching { tts.setSpeechRate(rate) }
             val id = "noryx-${UUID.randomUUID()}"
+            val timeoutHandler = Handler(Looper.getMainLooper())
             var replied = false
-            synchronized(offlineTtsLock) {
-                pendingTtsDone[id] = {
+            val finishOnce = { ok: Boolean ->
+                val cb = synchronized(offlineTtsLock) {
+                    pendingTtsDone.remove(id)
                     if (!replied) {
                         replied = true
-                        runOnUiThread { result.success(true) }
+                        true
+                    } else {
+                        false
                     }
+                }
+                if (cb) {
+                    runOnUiThread { result.success(ok) }
+                }
+            }
+            val timeoutRunnable = Runnable { finishOnce(false) }
+            timeoutHandler.postDelayed(timeoutRunnable, 14_000L)
+            synchronized(offlineTtsLock) {
+                pendingTtsDone[id] = {
+                    timeoutHandler.removeCallbacks(timeoutRunnable)
+                    finishOnce(true)
                 }
             }
             val params = Bundle().apply {
@@ -504,11 +544,8 @@ class MainActivity : FlutterFragmentActivity() {
             }
             val code = tts.speak(text.take(400), TextToSpeech.QUEUE_FLUSH, params, id)
             if (code != TextToSpeech.SUCCESS) {
-                synchronized(offlineTtsLock) { pendingTtsDone.remove(id) }
-                if (!replied) {
-                    replied = true
-                    runOnUiThread { result.success(false) }
-                }
+                timeoutHandler.removeCallbacks(timeoutRunnable)
+                finishOnce(false)
             }
         }
     }

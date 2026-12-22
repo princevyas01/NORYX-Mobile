@@ -474,41 +474,63 @@ class ModelStore {
         orElse: () => const <String, Object?>{},
       );
       if (entry.isEmpty) return false;
+      final expectedBytes = entry['bytes'];
+      final expectedSha = entry['sha256'];
+      if (expectedBytes is! int || expectedSha is! String) return false;
       final stat = await file.stat();
-      if (entry['bytes'] != stat.size) return false;
-      final digest = await sha256.bind(file.openRead()).first;
-      return entry['sha256'] == digest.toString();
+      if (expectedBytes != stat.size) return false;
+      // Hash on a worker isolate so verifying multi-hundred-MB GGUF files
+      // never freezes the Flutter UI thread.
+      final actualSha = await _sha256FileInIsolate(file.path);
+      return expectedSha == actualSha;
     } catch (_) {
       return false;
     }
   }
 
+  /// Fast inventory listing for UI screens. Avoids re-SHA-256-hashing large
+  /// model packs on every screen open; full SHA-256 verification still runs on
+  /// every import, inspection, `acquireKwsPackLease()`, and `LocalLlmService.load()`.
   Future<Map<ModelRole, List<FileSystemEntity>>> listFiles() async {
     final result = <ModelRole, List<FileSystemEntity>>{};
     for (final role in ModelRole.values) {
       if (role == ModelRole.kws) {
         final root = await _roleRootDirectory(role);
-        result[role] = await _withKwsLock(() async {
-          final directory = await _recoverKwsActiveDirectoryUnlocked(root);
-          return _visibleModelFiles(directory);
-        });
+        final active = Directory(p.join(root.path, 'active'));
+        if (await active.exists()) {
+          result[role] = await _visibleModelFilesAsync(active);
+        } else {
+          result[role] = const [];
+        }
       } else {
         final directory = await _roleDirectory(role);
-        result[role] = _visibleModelFiles(directory);
+        result[role] = await _visibleModelFilesAsync(directory);
       }
     }
     return result;
   }
 
-  List<FileSystemEntity> _visibleModelFiles(Directory directory) =>
-      directory.listSync().where((entity) {
-        if (entity is! File) return false;
-        final name = p.basename(entity.path).toLowerCase();
-        return !name.startsWith('manifest.json') &&
-            !name.endsWith('.part') &&
-            !name.endsWith('.tmp') &&
-            !name.endsWith('.bak');
-      }).toList();
+  Future<List<FileSystemEntity>> _visibleModelFilesAsync(Directory directory) async {
+    final files = <FileSystemEntity>[];
+    await for (final entity in directory.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = p.basename(entity.path).toLowerCase();
+      if (!name.startsWith('manifest.json') &&
+          !name.endsWith('.part') &&
+          !name.endsWith('.tmp') &&
+          !name.endsWith('.bak')) {
+        files.add(entity);
+      }
+    }
+    return files;
+  }
+
+  static Future<String> _sha256FileInIsolate(String filePath) =>
+      Isolate.run<String>(() async {
+        final file = File(filePath);
+        final digest = await sha256.bind(file.openRead()).first;
+        return digest.toString();
+      });
 
   /// Explicitly user-initiated HTTPS download for a GGUF local language model.
   ///
@@ -561,7 +583,7 @@ class ModelStore {
         throw const FormatException('Downloaded GGUF contains no model tensors.');
       }
 
-      final digest = await sha256.bind(temp.openRead()).first;
+      final digest = await _sha256FileInIsolate(temp.path);
       if (await backup.exists()) await backup.delete();
       if (await destination.exists()) await destination.rename(backup.path);
       try {
@@ -637,7 +659,7 @@ class ModelStore {
       );
 
       onPhase?.call('Verifying SHA-256 integrity…');
-      final archiveDigest = (await sha256.bind(tempArchive.openRead()).first).toString();
+      final archiveDigest = await _sha256FileInIsolate(tempArchive.path);
       if (entry.expectedSha256 != null &&
           entry.expectedSha256!.toLowerCase() != archiveDigest) {
         throw StateError(
@@ -975,11 +997,10 @@ class ModelStore {
     final installed = <String>{};
     // LLM files
     final llmDir = await _roleDirectory(ModelRole.llm);
-    final llmNames = llmDir
-        .listSync(followLinks: false)
-        .whereType<File>()
-        .map((f) => p.basename(f.path).toLowerCase())
-        .toSet();
+    final llmNames = <String>{};
+    await for (final entity in llmDir.list(followLinks: false)) {
+      if (entity is File) llmNames.add(p.basename(entity.path).toLowerCase());
+    }
     for (final llm in kRecommendedGgufModels) {
       if (llmNames.contains(llm.fileName.toLowerCase())) {
         installed.add(llm.id);

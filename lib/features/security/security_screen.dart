@@ -25,6 +25,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
   final _voice = VoiceService();
   late final StreamSubscription _wakeSubscription;
   late Future<bool> _kwsPack;
+  late Future<NoryxSpeakerStatus> _speakerStatus;
   bool _arming = false;
   bool _armed = false;
   bool _wakeDetected = false;
@@ -42,6 +43,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _kwsPack = _voice.canArmWakeWord();
+    _speakerStatus = NoryxSpeakerBridge.instance.status();
     unawaited(_refreshOwnerVoiceState());
     _wakeSubscription = _voice.wakeEvents.listen(
       (detection) {
@@ -191,6 +193,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
     setState(() {
       _ownerModelReady = model != null;
       _ownerEnrolled = enrolled;
+      _speakerStatus = NoryxSpeakerBridge.instance.status();
     });
   }
 
@@ -237,6 +240,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
       setState(() {
         _ownerEnrolled = true;
         _enrollHoloState = AssistantHoloState.idle;
+        _speakerStatus = NoryxSpeakerBridge.instance.status();
         _ownerVoiceStatus =
             'Owner voice enrolled (mean consistency ${saved.meanConsistency.toStringAsFixed(2)}, AES-256-GCM encrypted). Raw audio discarded.';
       });
@@ -313,13 +317,10 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                   borderRadius: BorderRadius.circular(24),
                 ),
                 alignment: Alignment.center,
-                child: ValueListenableBuilder<double>(
-                  valueListenable: NoryxVoiceAssistantService.instance.audioEnergy,
-                  builder: (_, energy, _) => NoryxHoloEntity(
-                    size: 136,
-                    state: _enrollHoloState,
-                    audioEnergy: energy,
-                  ),
+                child: NoryxHoloEntity(
+                  size: 136,
+                  state: _enrollHoloState,
+                  energyListenable: NoryxVoiceAssistantService.instance.audioEnergy,
                 ),
               ),
             ),
@@ -591,7 +592,7 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
             ),
           ),
           FutureBuilder<NoryxSpeakerStatus>(
-            future: NoryxSpeakerBridge.instance.status(),
+            future: _speakerStatus,
             builder: (context, snapshot) {
               final s = snapshot.data;
               return Card(
@@ -609,7 +610,12 @@ class _SecurityScreenState extends State<SecurityScreen> with WidgetsBindingObse
                           tooltip: 'Delete all speaker profiles',
                           onPressed: () async {
                             await NoryxSpeakerBridge.instance.deleteAllProfiles();
-                            if (mounted) setState(() {});
+                            if (mounted) {
+                              setState(() {
+                                _ownerEnrolled = false;
+                                _speakerStatus = NoryxSpeakerBridge.instance.status();
+                              });
+                            }
                           },
                         )
                       : null,

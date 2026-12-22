@@ -118,6 +118,18 @@ class ActionRouter {
     );
     // Strip leading/trailing quotes and punctuation.
     text = text.replaceAll(RegExp(r'^[“”"\x27.,!?;:\s-]+|[“”"\x27.,!?;:\s-]+$'), '').trim();
+    // Strip stray comma right after Whisper command verb ("Play, Kesariya." -> "Play Kesariya").
+    text = text.replaceFirstMapped(
+      RegExp(r'^(play|open|launch|start|call|phone|dial|ring)[,;:]+\s+', caseSensitive: false),
+      (m) => '${m.group(1)} ',
+    );
+    // Normalize Hinglish "torch/flashlight jalao | band karo".
+    if (RegExp(r'^(?:torch|flashlight|flash)\s+(?:jalao|chalu karo|on karo)$', caseSensitive: false).hasMatch(text)) {
+      return 'turn on flashlight';
+    }
+    if (RegExp(r'^(?:torch|flashlight|flash)\s+(?:band karo|bujhao|off karo)$', caseSensitive: false).hasMatch(text)) {
+      return 'turn off flashlight';
+    }
     // Normalize Hinglish "X ko call karo" -> "call X".
     final hinglishCall = RegExp(
       r'^(.+?)\s+(?:ko|la)\s+(?:call|phone|dial)\s*(?:karo|kara|karna|laga|lagao)?$',
