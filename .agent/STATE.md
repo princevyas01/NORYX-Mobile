@@ -3,46 +3,34 @@
 **Project:** NORYX Mobile (`com.noryx.mobile`)  
 **Canonical Workspace:** `E:\noryx\NORYX_WORK\canonical`  
 **Git Branch:** `integration/m0102-m017-completion`  
-**Code Commit:** `0532eed`  
-**Updated:** 2026-12-22T22:08+05:30
+**Updated:** 2026-12-22T22:48+05:30
 
-## Verified Host, Build & Artifact Status (`0532eed`)
+## Verified Host, Binary & Install Status
 
-- `flutter analyze --no-fatal-infos`: **0 errors, 0 warnings** (20 info lints).
-- `flutter test`: **180/180 passed** (includes `v8_runtime_fixes_test.dart`, `v8_ui_smoke_test.dart`, `action_router_security_test.dart`, `local_runtime_test.dart`).
-- `E:\noryx\NORYX_FINAL\artifacts\app-release.apk` (with `NoryxAccessibilityService`): `128,158,741` B (`arm64-v8a`) · `v2+v3` signed · 16 KB `zipalign` OK · SHA-256 `3928435905cc1321387c83fc23d23901812a4af72fdef2178c1cf74cae064a65`
-- `E:\noryx\NORYX_FINAL\artifacts\app-diagnostic-no-accessibility.apk` (no `AccessibilityService`, **installed live** on RMX3853): `128,158,596` B (`arm64-v8a`) · `v2+v3` signed · 16 KB `zipalign` OK · SHA-256 `977584dc2e15103787a103bb7484d5d1c971ace934df791f82ab50ae93cdd1e4`
-- `E:\noryx\NORYX_FINAL\NORYX_MOBILE_FLUTTER_INTEGRATED_SOURCE.zip` (secret-free): `2,102,751` B · SHA-256 `77dda4f8eff11a026050ae813fa70aae345dd8ec4af6b9d6e3f68b15fc6958e6`
-- Checksum manifest: `E:\noryx\NORYX_FINAL\checksums\SHA256SUMS.txt`
+- `flutter analyze --no-fatal-infos`: **0 errors, 0 warnings** (20 info lints; `packages/**` excluded from root analyzer).
+- `flutter test`: **184/184 passed** (includes `v8_runtime_fixes_test.dart`, `v8_ui_smoke_test.dart`, `action_router_security_test.dart`, `local_runtime_test.dart`).
+- **ARM64 SIMD binary verification (`llvm-objdump` on `libggml-cpu-android_armv8.6_1.so`, `668 KB` stripped):**
+  - `SDOT`: **`699`** (was **`0`**)
+  - `SMMLA`: **`158`** (was **`0`**)
+  - `FMLA_FP16`: **`8`** (was **`0`**)
+  - Plus runtime-dispatched fallback variants `android_armv8.0_1`, `android_armv8.2_1`, `android_armv8.2_2` selected via `getauxval()` + `ggml_backend_load()` by SONAME (safe with `extractNativeLibs="false"`).
+- **Artifacts (`E:\noryx\NORYX_FINAL\checksums\SHA256SUMS.txt`):**
+  - `artifacts/app-release.apk` (`128,628,210` B, `za=0`, `acc=1`, `mainQ=2`, SHA-256 `8a734784c218264606c5aabe072f854c072db94a21371077ad86551faaec3d22`)
+  - `artifacts/app-diagnostic-no-accessibility.apk` (`129,174,870` B, `za=0`, `acc=0`, `mainQ=2`, **installed via `adb install -r` → `INSTALL_RC=0`**, SHA-256 `4880b8063a84b89e0e58a4532c6e8bf847c6525d511fdbd8acced73a56073f95`)
+  - `NORYX_MOBILE_FLUTTER_INTEGRATED_SOURCE.zip` (`1,864` files, `6,859,132` B, secret-free, SHA-256 `f4119dae3c165d79003998061fb84b3a1b90ea942e6fec1386e506f81d9a17af`)
 
-## Live RMX3853 Verification (`0532eed`, `app-diagnostic-no-accessibility.apk`)
+## Key Engineering Fixes Completed
 
-- **Install:** `adb install -r` → `Success` (`INSTALL_RC=0`, preserved all app data and installed models).
-- **Cold start:** `TotalTime: 368 ms` (`WaitTime: 372 ms`), zero `FATAL` / `SIGABRT`.
-- **UI & Models (`final_chat.png`):** Assistant screen shows white theme, `Voice: Kokoro Neural · Local first`, and `Local LLM connected: qwen2.5-0.5b-instruct-q4_k...`; `"check my battery"` returned `"Your battery is at 56 percent."`.
-- **Full-length Kokoro neural TTS playback (`AudioTrack` `MODE_STREAM` chunked fix, `task-1647`):**
-  - `frameCount`: `4800` frames (`200 ms` ring buffer at `24000 Hz`, `chunkSize=2048`).
-  - Turn 1 (`AudioTrack 2180`): `22:05:36.916` → `22:05:38.869` = **`1.953 s`** (`40,394` frames delivered = `1.683 s` audio + `270 ms` drain, no cutoff).
-  - Turn 2 (`AudioTrack 2181`, warm Kokoro): `22:05:46.737` → `22:05:48.656` = **`1.919 s`** (`40,393` frames delivered = `1.683 s` audio + `236 ms` drain, no cutoff).
-- **Memory (`dumpsys meminfo`, warm Kokoro active):** `TOTAL PSS: 494,756 kB` (`~495 MB` / `483 MiB`), `Graphics: 12,176 kB` (`~12.2 MB`).
-
-## Key Implemented Fixes (`e4d5c84` + `0532eed`)
-
-1. **Model Manager & corrupt storage recovery:** Per-key `bad base-64` recovery in `LocalRuntimePreferences` (deletes only unreadable key, sets warning banner), fail-closed reads in `SecureStore`, immediate default config render in `ModelsScreen`, `Isolate.run` SHA-256 verification, and `Expanded` fix on `LOCAL INFERENCE POLICY` header.
-2. **Smooth 60 FPS GPU UI:** Pure GPU `CustomPainter` `NoryxHoloEntity` with cached shaders and preallocated `Float32List` buffers; automatic `Ticker` pause when inactive, covered by another route, in an inactive tab (`TickerMode`), or backgrounded; duplicate `WakeOverlayScreen` push removed; `SecurityScreen` Future cached.
-3. **Full-length natural offline speech & warm voice workers:** Chunked `MODE_STREAM` `AudioTrack` (`200 ms` ring buffer, `2048`-sample chunks, drain delay) in `NoryxOfflineVoiceRuntime.kt`; packed PCM16 `playPcm16` IPC; warm 4-thread isolates with idle auto-unload (`Whisper`: `45 s`, `Kokoro/Piper TTS`: `60 s`, `WeSpeaker`: `60 s`); debug-tag speech sanitizer; voice-capture error/retry handling; natural spoken replies in `ActionRouter` + Hinglish torch phrases.
-4. **RAM-guarded warm Qwen2.5 LLM (`local_llm_service.dart`, `local_runtime_preferences.dart`, `local_runtime_policy.dart`):**
-   - Default `maxTokens` reduced to **`128`** (voice turns clamped to `96` tokens with 1–2 short spoken sentences prompt).
-   - Session GGUF SHA-256 cache (`_verifiedFiles` keyed by path + size + mtimeMs) avoids re-hashing unchanged files during a session.
-   - Keeps Qwen2.5 warm for up to **`90 s`** between consecutive turns so follow-ups avoid reloading from flash storage.
-   - Enforces system RAM reserve `max(1280 MiB, 20% total RAM, memoryThresholdBytes)` (~`1.43 GiB` on `7.14 GiB` RMX3853) at admission, preflight before each warm turn, every `8 s` during generation, and post-generation.
-   - Immediately unloads on idle timeout, memory pressure (`didHaveMemoryPressure`), thermal/RAM guard stop, error/truncation, or when NORYX leaves the foreground (`paused`/`hidden`/`detached`).
+1. **90s+ `"Loading local model..."` freeze root-caused & fixed:** Live `ps -T` on RMX3853 showed `DartWorker` pinned at 100% CPU inside pure-Dart `package:crypto` SHA-256 hashing the `491 MB` Qwen GGUF (`~4–5 MB/s`) before `LlamaJNI` ever started. Replaced with native Android hardware-accelerated `MessageDigest.getInstance("SHA-256")` (`MainActivity.kt` `sha256File`, canonical app-private path check, 1 MiB buffer).
+2. **Vendored `packages/llama_flutter_android` (`dependency_overrides`):** Enabled `GGML_BACKEND_DL=ON` + `GGML_CPU_ALL_VARIANTS=ON` (4 universal Android ARMv8.x variants), disabled `GGML_OPENMP=OFF` and `GGML_LLAMAFILE=OFF`, enabled `use_mmap=true` and `LLAMA_FLASH_ATTN_TYPE_AUTO`, fixed the `g_n_past` KV-cache leak with **prefix-matched KV cache reuse**, and removed per-token logcat spam (replaced with 1 `perf:` summary line).
+3. **Any-app fuzzy launcher + flexible scripts (`<2 ms`, zero LLM):** Added standard `ACTION_MAIN`/`CATEGORY_LAUNCHER` `<queries>` intent + `launchAppByName()` with Levenshtein typo matching in `MainActivity.kt`, plus repeated English/Hinglish/Marathi filler stripping and `_rewriteFlexibleIntent()` in `ActionRouter` (`morning briefing`, `check ram`, `check storage`, `battery`, `time`, `date`, `sleep mode`, `open <any app>`, `play <song>`, `call <contact>` w/ confirmation, `torch`, notes, settings, screen read). Documented in `documentation/VOICE_COMMANDS.md`.
+4. **Hard Gemini privacy shutdown:** Added `GeminiService._privateScopeDepth` + `externalPrivacyLock` + `runWithPrivacyLock()` so Gemini refuses to even read the stored API key while continuous `"Hey NORYX"` listening, voice capture, call confirmation, or any app/device script is active.
+5. **Fast ASR, Silero VAD, parallel speaker+ASR, streaming TTS:** Added verified `Moonshine Tiny EN` (`29.8 MB`) and `SenseVoice Small INT8` (`165.8 MB`) to Model Manager catalog, Silero VAD denoising inside `_WarmAsrWorker`, tighter endpointing (`520 ms` silence / `650 ms` min speech), concurrent `Future.wait` owner-voice + ASR (aborting before action/LLM if owner check fails), Whisper `language` hint (`'en'` default), live token streaming (`ChatScreen` + `NoryxVoiceAssistantService` sentence-by-sentence TTS queue), and stopped `ChatScreen._send()` from unloading Qwen after deterministic commands.
+6. **Continuous listening preserved:** `stopOnWake: false` resumes `"Hey NORYX"` listening automatically after every spoken reply until stopped by the user.
 
 ## Honest Remaining Gaps
 
-- **Installed variant:** `app-diagnostic-no-accessibility.apk` is the currently installed APK on RMX3853 (full `app-release.apk` with `NoryxAccessibilityService` is built and signed in `E:\noryx\NORYX_FINAL\artifacts\`, awaiting explicit user install approval if Play Protect / ColorOS `InstallGuideActivity` prompts).
-- **Live multi-turn Qwen2.5 timing:** `128`-token default, `96`-token concise voice prompt, session hash cache, and `90 s` RAM-guarded warm cache are implemented, unit-tested (`180/180`), and built/installed, but `task-1647` exercised two deterministic `"check my battery"` + Kokoro TTS turns rather than timing a live multi-turn Qwen2.5 prompt on-device.
-- **SpinWave auto-play:** `C:\music` (`com.vibeflow.music_player`) needs a `MEDIA_PLAY_FROM_SEARCH` intent receiver added inside that separate repo (untouched here).
-- **Hardware-DSP hotword:** Stock Android 16 / ColorOS restricts always-off DSP hotword to privileged `ROLE_ASSISTANT` apps; NORYX uses a visible user-armed foreground KWS listener.
-- **Marathi neural TTS & Gmail OAuth:** No official Marathi Piper voice in `sherpa-onnx` yet; Gmail OAuth still awaits the user's Google Cloud Android OAuth client ID.
-- **Dual SQLite DBs:** `noryx_local.db` and `noryx_workspace.db` remain separate.
+- **Live RMX3853 benchmark on final build pending USB reconnect:** `app-diagnostic-no-accessibility.apk` (`4880b806...`) installed cleanly (`INSTALL_RC=0`), but USB disconnected right before the live benchmark could capture `LlamaJNI: Loaded CPU backend variant: android_armv8.6_1`, exact `prefill_ms`/`tok/s`, `morning briefing`, and `launchAppByName` on-device.
+- **No separate in-app custom macro editor UI yet:** Scripts are deterministic built-in handlers inside `ActionRouter`.
+- **Gemini API key:** Never hardcoded; user enters their own key in **More → Gemini settings**.
+- **SpinWave (`C:\music`), hardware-DSP hotword, Marathi Piper TTS, Gmail OAuth client ID:** Same external limitations documented previously.

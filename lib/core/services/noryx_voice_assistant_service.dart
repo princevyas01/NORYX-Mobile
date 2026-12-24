@@ -15,6 +15,7 @@ import '../../features/holo/noryx_holo_controller.dart';
 import 'action_router.dart';
 import 'action_security_service.dart';
 import 'android_bridge.dart';
+import 'gemini_service.dart';
 import 'local_llm_service.dart';
 import 'local_runtime_preferences.dart';
 import 'model_store.dart';
@@ -35,10 +36,33 @@ class PendingVoiceCall {
   final bool directCallEligible;
 }
 
-/// Reusable isolate holding a loaded Whisper ONNX recognizer with bounded idle
-/// auto-unload so consecutive commands & call confirmations respond fast without
-/// keeping Whisper resident when idle.
-class _WarmWhisperWorker {
+/// Descriptor for any supported offline ASR pack in `sherpa-onnx 2.0.4`.
+class _AsrDescriptor {
+  const _AsrDescriptor({
+    required this.kind,
+    required this.id,
+    required this.encoder,
+    this.decoder = '',
+    required this.tokens,
+    this.model = '',
+  });
+
+  /// 'moonshine', 'sensevoice', or 'whisper'
+  final String kind;
+  final String id;
+  final String encoder;
+  final String decoder;
+  final String tokens;
+  final String model;
+
+  String cacheKey({required String languageHint, required String vadPath}) =>
+      '$kind|$id|$encoder|$decoder|$model|$tokens|$languageHint|$vadPath';
+}
+
+/// Reusable isolate holding a loaded offline ASR recognizer (Moonshine Tiny,
+/// SenseVoice INT8, or Whisper Tiny/Base) plus optional Silero VAD speech
+/// stripping, with bounded 45 s idle auto-unload.
+class _WarmAsrWorker {
   Isolate? _isolate;
   SendPort? _commands;
   ReceivePort? _events;
@@ -52,26 +76,31 @@ class _WarmWhisperWorker {
   bool get isLoaded => _isolate != null && _commands != null;
 
   Future<String> transcribe({
-    required String encoder,
-    required String decoder,
-    required String tokens,
+    required _AsrDescriptor descriptor,
+    required String languageHint,
+    required String vadPath,
     required Float32List samples,
   }) async {
     _idleTimer?.cancel();
-    final key = '$encoder|$decoder|$tokens';
+    final key = descriptor.cacheKey(languageHint: languageHint, vadPath: vadPath);
     if (_loadedKey != key || !isLoaded) {
       await unload();
-      await _spawn(encoder: encoder, decoder: decoder, tokens: tokens, key: key);
+      await _spawn(
+        descriptor: descriptor,
+        languageHint: languageHint,
+        vadPath: vadPath,
+        key: key,
+      );
     }
     final cmd = _commands;
     if (cmd == null) {
-      throw StateError('Whisper worker failed to initialize.');
+      throw StateError('ASR worker failed to initialize.');
     }
     final completer = Completer<String>();
     _pendingDecode = completer;
     cmd.send({'type': 'decode', 'samples': samples});
     try {
-      return await completer.future.timeout(const Duration(seconds: 45));
+      return await completer.future.timeout(const Duration(seconds: 35));
     } finally {
       _pendingDecode = null;
       _idleTimer?.cancel();
@@ -82,9 +111,9 @@ class _WarmWhisperWorker {
   }
 
   Future<void> _spawn({
-    required String encoder,
-    required String decoder,
-    required String tokens,
+    required _AsrDescriptor descriptor,
+    required String languageHint,
+    required String vadPath,
     required String key,
   }) async {
     final events = ReceivePort();
@@ -93,15 +122,15 @@ class _WarmWhisperWorker {
     _eventSub = events.listen((msg) {
       if (msg == null) {
         if (!(_ready?.isCompleted ?? true)) {
-          _ready!.completeError(StateError('Whisper isolate exited unexpectedly.'));
+          _ready!.completeError(StateError('ASR isolate exited unexpectedly.'));
         }
         if (!(_pendingDecode?.isCompleted ?? true)) {
-          _pendingDecode!.completeError(StateError('Whisper isolate exited during transcription.'));
+          _pendingDecode!.completeError(StateError('ASR isolate exited during transcription.'));
         }
         return;
       }
       if (msg is List && msg.length >= 2) {
-        final err = StateError('Whisper isolate error: ${msg.join(' ')}');
+        final err = StateError('ASR isolate error: ${msg.join(' ')}');
         if (!(_ready?.isCompleted ?? true)) {
           _ready!.completeError(err);
         } else if (!(_pendingDecode?.isCompleted ?? true)) {
@@ -122,7 +151,7 @@ class _WarmWhisperWorker {
           }
           break;
         case 'error':
-          final err = StateError('${msg['message'] ?? 'Whisper error'}');
+          final err = StateError('${msg['message'] ?? 'ASR error'}');
           if (!(_ready?.isCompleted ?? true)) {
             _ready!.completeError(err);
           } else if (!(_pendingDecode?.isCompleted ?? true)) {
@@ -132,16 +161,20 @@ class _WarmWhisperWorker {
       }
     });
     _isolate = await Isolate.spawn<Map<String, Object?>>(
-      _whisperWorkerMain,
+      _asrWorkerMain,
       {
         'events': events.sendPort,
-        'encoder': encoder,
-        'decoder': decoder,
-        'tokens': tokens,
+        'kind': descriptor.kind,
+        'encoder': descriptor.encoder,
+        'decoder': descriptor.decoder,
+        'model': descriptor.model,
+        'tokens': descriptor.tokens,
+        'language': languageHint,
+        'vadPath': vadPath,
       },
       onError: events.sendPort,
       onExit: events.sendPort,
-      debugName: 'NORYX-Whisper',
+      debugName: 'NORYX-ASR',
     );
     await _ready!.future.timeout(const Duration(seconds: 30));
   }
@@ -165,47 +198,135 @@ class _WarmWhisperWorker {
     _events?.close();
     _events = null;
     if (!(_pendingDecode?.isCompleted ?? true)) {
-      _pendingDecode!.completeError(StateError('Whisper unloaded.'));
+      _pendingDecode!.completeError(StateError('ASR unloaded.'));
     }
     _pendingDecode = null;
     _ready = null;
   }
 }
 
-Future<void> _whisperWorkerMain(Map<String, Object?> args) async {
+Future<void> _asrWorkerMain(Map<String, Object?> args) async {
   final events = args['events'] as SendPort;
   final commands = ReceivePort();
   sherpa.OfflineRecognizer? recognizer;
+  sherpa.VoiceActivityDetector? vad;
   try {
     await sherpa.initBindingsAsync();
-    recognizer = sherpa.OfflineRecognizer(
-      sherpa.OfflineRecognizerConfig(
-        model: sherpa.OfflineModelConfig(
-          whisper: sherpa.OfflineWhisperModelConfig(
-            encoder: args['encoder']! as String,
-            decoder: args['decoder']! as String,
-            language: '',
-            task: 'transcribe',
-          ),
-          tokens: args['tokens']! as String,
-          modelType: 'whisper',
-          numThreads: 4,
-          provider: 'cpu',
+    final kind = args['kind']! as String;
+    final tokens = args['tokens']! as String;
+    final language = (args['language'] as String?) ?? '';
+    final vadPath = (args['vadPath'] as String?) ?? '';
+
+    final sherpa.OfflineModelConfig modelConfig;
+    if (kind == 'moonshine') {
+      modelConfig = sherpa.OfflineModelConfig(
+        moonshine: sherpa.OfflineMoonshineModelConfig(
+          encoder: args['encoder']! as String,
+          mergedDecoder: args['decoder']! as String,
         ),
-      ),
-    );
+        tokens: tokens,
+        numThreads: 4,
+        provider: 'cpu',
+      );
+    } else if (kind == 'sensevoice') {
+      modelConfig = sherpa.OfflineModelConfig(
+        senseVoice: sherpa.OfflineSenseVoiceModelConfig(
+          model: args['model']! as String,
+          language: language.isEmpty ? 'auto' : language,
+          useInverseTextNormalization: true,
+        ),
+        tokens: tokens,
+        modelType: 'sense_voice',
+        numThreads: 4,
+        provider: 'cpu',
+      );
+    } else {
+      modelConfig = sherpa.OfflineModelConfig(
+        whisper: sherpa.OfflineWhisperModelConfig(
+          encoder: args['encoder']! as String,
+          decoder: args['decoder']! as String,
+          language: language,
+          task: 'transcribe',
+        ),
+        tokens: tokens,
+        modelType: 'whisper',
+        numThreads: 4,
+        provider: 'cpu',
+      );
+    }
+    recognizer = sherpa.OfflineRecognizer(sherpa.OfflineRecognizerConfig(model: modelConfig));
+
+    if (vadPath.isNotEmpty && File(vadPath).existsSync()) {
+      try {
+        vad = sherpa.VoiceActivityDetector(
+          config: sherpa.VadModelConfig(
+            sileroVad: sherpa.SileroVadModelConfig(
+              model: vadPath,
+              threshold: 0.45,
+              minSilenceDuration: 0.35,
+              minSpeechDuration: 0.15,
+              windowSize: 512,
+              maxSpeechDuration: 8.0,
+            ),
+            sampleRate: 16000,
+            numThreads: 1,
+            provider: 'cpu',
+            debug: false,
+          ),
+          bufferSizeInSeconds: 12.0,
+        );
+      } catch (_) {
+        vad = null;
+      }
+    }
+
     events.send({'type': 'ready', 'commandPort': commands.sendPort});
     await for (final msg in commands) {
       if (msg == 'stop') break;
       if (msg is! Map || msg['type'] != 'decode') continue;
-      final samples = msg['samples'];
-      if (samples is! Float32List || samples.isEmpty) {
+      final rawSamples = msg['samples'];
+      if (rawSamples is! Float32List || rawSamples.isEmpty) {
         events.send({'type': 'result', 'text': ''});
         continue;
       }
+
+      var decodeSamples = rawSamples;
+      if (vad != null) {
+        try {
+          vad.reset();
+          const win = 512;
+          for (var offset = 0; offset + win <= rawSamples.length; offset += win) {
+            vad.acceptWaveform(Float32List.sublistView(rawSamples, offset, offset + win));
+          }
+          vad.flush();
+          final segments = <Float32List>[];
+          var totalLen = 0;
+          while (!vad.isEmpty()) {
+            final seg = vad.front();
+            vad.pop();
+            if (seg.samples.isNotEmpty) {
+              segments.add(seg.samples);
+              totalLen += seg.samples.length;
+            }
+          }
+          if (segments.isNotEmpty && totalLen >= 2400) {
+            const pad = 1600; // 100 ms soft margin
+            final merged = Float32List(totalLen + pad * 2);
+            var cursor = pad;
+            for (final s in segments) {
+              merged.setRange(cursor, cursor + s.length, s);
+              cursor += s.length;
+            }
+            decodeSamples = merged;
+          }
+        } catch (_) {
+          // Fall back cleanly to the RMS-trimmed waveform.
+        }
+      }
+
       final stream = recognizer.createStream();
       try {
-        stream.acceptWaveform(samples: samples, sampleRate: 16000);
+        stream.acceptWaveform(samples: decodeSamples, sampleRate: 16000);
         recognizer.decode(stream);
         events.send({'type': 'result', 'text': recognizer.getResult(stream).text.trim()});
       } catch (e) {
@@ -217,6 +338,7 @@ Future<void> _whisperWorkerMain(Map<String, Object?> args) async {
   } catch (e) {
     events.send({'type': 'error', 'message': '$e'});
   } finally {
+    try { vad?.free(); } catch (_) {}
     try { recognizer?.free(); } catch (_) {}
     commands.close();
   }
@@ -233,14 +355,28 @@ Future<void> _whisperWorkerMain(Map<String, Object?> args) async {
 ///   SPEAKING (Kokoro/Piper + bundled lexicon-en-us.txt, or strictly-offline Android TTS fallback) ->
 ///   ARMED (with echo suppression cooldown so NORYX never wakes on its own voice!).
 class NoryxVoiceAssistantService {
-  NoryxVoiceAssistantService._();
+  NoryxVoiceAssistantService._() {
+    // Hard privacy invariant: shut down Gemini completely while continuous
+    // wake-word listening, voice capture, or call confirmation is active.
+    GeminiService.externalPrivacyLock = () =>
+        isArmed.value ||
+        _capturingCommand ||
+        _capturingEnrollmentSample ||
+        _awaitingCallReply ||
+        _processingTurn ||
+        pendingCall.value != null;
+  }
   static final instance = NoryxVoiceAssistantService._();
 
   final AndroidBridge _bridge = AndroidBridge();
   final OwnerVoiceService _ownerVoice = OwnerVoiceService.instance;
   final NoryxTtsService _tts = NoryxTtsService.instance;
   final ActionRouter _router = ActionRouter();
-  final _WarmWhisperWorker _whisper = _WarmWhisperWorker();
+  final _WarmAsrWorker _whisper = _WarmAsrWorker();
+
+  /// Optional language hint for Whisper/SenseVoice (`'en'` skips Whisper's
+  /// slow auto-language detection pass; set `''` for auto HI/MR/EN detection).
+  final ValueNotifier<String> asrLanguageHint = ValueNotifier<String>('en');
 
   final ValueNotifier<AssistantHoloState> holoState =
       ValueNotifier<AssistantHoloState>(AssistantHoloState.idle);
@@ -276,8 +412,11 @@ class NoryxVoiceAssistantService {
   int _armedFrameCount = 0;
 
   static const int _sampleRate = 16000;
-  static const int _maxCmdSamples = _sampleRate * 6;
+  static const int _maxCmdSamples = _sampleRate * 5;
   static const double _speechRmsThreshold = 0.011;
+  static const int _endpointMinSpeechMs = 650;
+  static const int _endpointSilenceMs = 520;
+  static const int _callConfirmSilenceMs = 420;
 
   /// Arms continuous user-visible foreground listening for "Hey NORYX".
   Future<void> armWakeAssistant() async {
@@ -385,8 +524,8 @@ class NoryxVoiceAssistantService {
           lastSpeech = now;
         }
         if (heardSpeech &&
-            now.difference(startedAt).inMilliseconds >= 1100 &&
-            now.difference(lastSpeech).inMilliseconds >= 950) {
+            now.difference(startedAt).inMilliseconds >= _endpointMinSpeechMs &&
+            now.difference(lastSpeech).inMilliseconds >= _endpointSilenceMs) {
           finish();
         }
       }
@@ -525,7 +664,7 @@ class NoryxVoiceAssistantService {
     statusText.value = 'Listening… speak your command';
     try {
       final audio = await captureSingleUtterance(
-        duration: const Duration(seconds: 6),
+        duration: const Duration(seconds: 5),
         stopOnSilence: true,
       );
       await _processCommandAudio(audio);
@@ -549,7 +688,7 @@ class NoryxVoiceAssistantService {
     statusText.value = 'Listening… speak now';
     try {
       final audio = await captureSingleUtterance(
-        duration: const Duration(seconds: 6),
+        duration: const Duration(seconds: 5),
         stopOnSilence: true,
       );
       final outcome = await _evaluateCommandAudio(audio, speakReply: true);
@@ -648,10 +787,13 @@ class NoryxVoiceAssistantService {
       }
       final elapsed = _cmdStartedAt == null ? Duration.zero : now.difference(_cmdStartedAt!);
       final silenceFor = _lastSpeechAt == null ? Duration.zero : now.difference(_lastSpeechAt!);
-      final maxMs = _awaitingCallReply ? 4500 : 6000;
+      final maxMs = _awaitingCallReply ? 3800 : 5000;
+      final silenceLimitMs = _awaitingCallReply ? _callConfirmSilenceMs : _endpointSilenceMs;
       if (_cmdBuffer.length >= _maxCmdSamples ||
           elapsed.inMilliseconds >= maxMs ||
-          (_heardSpeechInCmd && elapsed.inMilliseconds >= 950 && silenceFor.inMilliseconds >= 950)) {
+          (_heardSpeechInCmd &&
+              elapsed.inMilliseconds >= _endpointMinSpeechMs &&
+              silenceFor.inMilliseconds >= silenceLimitMs)) {
         _capturingCommand = false;
         final audio = Float32List.fromList(_cmdBuffer);
         _cmdBuffer.clear();
@@ -774,11 +916,12 @@ class NoryxVoiceAssistantService {
         await resolvePendingCall(confirmed: false);
         return;
       }
+      final vadPath = await _findVadModelPath();
       final trimmed = _trimCommandAudio(audio16k);
       final answer = await _whisper.transcribe(
-        encoder: asrFiles.encoder,
-        decoder: asrFiles.decoder,
-        tokens: asrFiles.tokens,
+        descriptor: asrFiles,
+        languageHint: asrLanguageHint.value,
+        vadPath: vadPath,
         samples: trimmed,
       );
       final norm = ActionRouter.normalizeSpokenCommand(answer).toLowerCase();
@@ -810,31 +953,21 @@ class NoryxVoiceAssistantService {
 
   Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
       _evaluateCommandAudio(Float32List audio16k, {required bool speakReply}) async {
-    // 1. Owner voice check (personalization gate when enrolled)
-    final enrolled = await _ownerVoice.hasEnrolledProfile();
-    if (requireOwnerVoice && enrolled) {
-      holoState.value = AssistantHoloState.verifyingOwner;
-      statusText.value = 'Verifying your voice…';
-      final check = await _ownerVoice.verifyAudio(audio16k);
-      if (!check.accepted) {
-        holoState.value = AssistantHoloState.error;
-        final msg = check.score <= 0
-            ? check.reason
-            : 'I didn’t recognize your voice (${check.score.toStringAsFixed(2)}).';
-        statusText.value = msg;
-        lastReply.value = msg;
-        if (speakReply) await _speakGuarded(msg);
-        return (transcript: '', reply: msg, callPrompt: null);
-      }
-    }
+    final turnWatch = Stopwatch()..start();
+    var spkMs = 0;
+    var asrMs = 0;
+    var routerMs = 0;
+    var llmTtftMs = -1;
+    var llmTotalMs = 0;
+    var firstTtsMs = -1;
 
-    // 2. Offline Whisper ASR (English / Hindi / Marathi / Hinglish)
-    holoState.value = AssistantHoloState.recognisingSpeech;
-    statusText.value = 'Transcribing offline…';
+    // 1. Prepare ASR + optional Silero VAD & check owner enrollment
+    final enrolled = await _ownerVoice.hasEnrolledProfile();
+    final runOwnerCheck = requireOwnerVoice && enrolled;
     final asrFiles = await _findAsrModel();
-    if (asrFiles == null) {
+    if (asrFiles == null && !runOwnerCheck) {
       holoState.value = AssistantHoloState.error;
-      const msg = 'Download Whisper Tiny (ASR) in Model Manager to understand voice commands.';
+      const msg = 'Download Moonshine Tiny or Whisper in Model Manager to understand voice commands.';
       statusText.value = msg;
       lastReply.value = msg;
       if (speakReply) await _speakGuarded(msg);
@@ -851,12 +984,69 @@ class NoryxVoiceAssistantService {
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
-    final rawTranscript = await _whisper.transcribe(
-      encoder: asrFiles.encoder,
-      decoder: asrFiles.decoder,
-      tokens: asrFiles.tokens,
-      samples: trimmed,
-    );
+    // 2. Run Owner Voice Verification AND Offline ASR IN PARALLEL to hide
+    //    speaker-embedding latency behind transcription. SECURITY INVARIANT:
+    //    both futures finish and any failed owner check STILL aborts before
+    //    ActionRouter or the LLM ever receives the transcript.
+    holoState.value = runOwnerCheck
+        ? AssistantHoloState.verifyingOwner
+        : AssistantHoloState.recognisingSpeech;
+    statusText.value = runOwnerCheck ? 'Listening & verifying voice…' : 'Transcribing offline…';
+
+    Future<SpeakerVerificationResult>? ownerFuture;
+    if (runOwnerCheck) {
+      final sw = Stopwatch()..start();
+      ownerFuture = _ownerVoice.verifyAudio(audio16k).whenComplete(() {
+        sw.stop();
+        spkMs = sw.elapsedMilliseconds;
+      });
+    }
+
+    Future<String>? asrFuture;
+    if (asrFiles != null) {
+      final vadPath = await _findVadModelPath();
+      final sw = Stopwatch()..start();
+      asrFuture = _whisper
+          .transcribe(
+            descriptor: asrFiles,
+            languageHint: asrLanguageHint.value,
+            vadPath: vadPath,
+            samples: trimmed,
+          )
+          .whenComplete(() {
+            sw.stop();
+            asrMs = sw.elapsedMilliseconds;
+          });
+    }
+
+    if (ownerFuture != null) {
+      final check = await ownerFuture;
+      if (!check.accepted) {
+        // Wait briefly for in-flight decode cleanup without using its output.
+        if (asrFuture != null) {
+          unawaited(asrFuture.catchError((_) => ''));
+        }
+        holoState.value = AssistantHoloState.error;
+        final msg = check.score <= 0
+            ? check.reason
+            : 'I didn’t recognize your voice.';
+        statusText.value = msg;
+        lastReply.value = msg;
+        if (speakReply) await _speakGuarded(msg);
+        return (transcript: '', reply: msg, callPrompt: null);
+      }
+    }
+
+    if (asrFuture == null) {
+      holoState.value = AssistantHoloState.error;
+      const msg = 'Download Moonshine Tiny or Whisper in Model Manager to understand voice commands.';
+      statusText.value = msg;
+      lastReply.value = msg;
+      if (speakReply) await _speakGuarded(msg);
+      return (transcript: '', reply: msg, callPrompt: null);
+    }
+
+    final rawTranscript = await asrFuture;
     final transcript = ActionRouter.normalizeSpokenCommand(rawTranscript);
     lastTranscript.value = rawTranscript.trim();
     if (transcript.isEmpty) {
@@ -868,13 +1058,16 @@ class NoryxVoiceAssistantService {
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
-    // 3. Execute smart normalized local action or local Qwen2.5 LLM
+    // 3. Execute instant normalized local action OR stream Qwen2.5 -> TTS live!
     holoState.value = AssistantHoloState.executing;
     statusText.value = 'Processing: "$transcript"';
+    final routerSw = Stopwatch()..start();
     final routed = await _router.execute(
       transcript,
       principal: ActionPrincipal.interactiveUi,
     );
+    routerSw.stop();
+    routerMs = routerSw.elapsedMilliseconds;
 
     if (routed.requiresCallConfirmation && routed.callConfirmation != null) {
       final first = routed.callConfirmation!.contacts.first;
@@ -894,28 +1087,93 @@ class NoryxVoiceAssistantService {
     String reply;
     if (routed.handled) {
       reply = routed.message;
+      lastReply.value = reply;
+      holoState.value = AssistantHoloState.speaking;
+      statusText.value = reply;
+      if (speakReply) {
+        final ttsSw = Stopwatch()..start();
+        await _speakGuarded(reply);
+        firstTtsMs = ttsSw.elapsedMilliseconds;
+      }
     } else {
       final selectedLlm = await LocalRuntimePreferences.instance.readSelectedModelPath();
       if (selectedLlm == null) {
         reply = 'No local LLM connected. Open Model Manager to download Qwen2.5 0.5B.';
+        lastReply.value = reply;
+        holoState.value = AssistantHoloState.speaking;
+        statusText.value = reply;
+        if (speakReply) await _speakGuarded(reply);
       } else {
         holoState.value = AssistantHoloState.interpretingCommand;
         statusText.value = 'Thinking locally…';
+        final llmSw = Stopwatch()..start();
         if (LocalLlmService.instance.activePath != selectedLlm) {
           await LocalLlmService.instance.load(selectedLlm);
         }
+
+        // Sentence-by-sentence streaming TTS queue: start speaking sentence 1
+        // the moment Qwen finishes it while Qwen generates sentence 2 in parallel.
+        final liveText = StringBuffer();
+        final sentenceBuf = StringBuffer();
+        Future<void> ttsChain = Future<void>.value();
+        var queuedAnySpeech = false;
+        void enqueueSentence(String rawChunk, {bool force = false}) {
+          if (!speakReply || !_tts.voiceRepliesEnabled.value) return;
+          final chunk = rawChunk.trim();
+          if (chunk.isEmpty) return;
+          if (!force && chunk.length < 16) return;
+          queuedAnySpeech = true;
+          ttsChain = ttsChain.then((_) async {
+            if (firstTtsMs < 0) firstTtsMs = turnWatch.elapsedMilliseconds;
+            holoState.value = AssistantHoloState.speaking;
+            await _speakGuarded(chunk);
+          }).catchError((_) {});
+        }
+
         reply = await LocalLlmService.instance.generate(
           transcript,
           maxTokensOverride: 96,
           conciseVoiceMode: true,
+          onToken: (tok) {
+            if (llmTtftMs < 0) llmTtftMs = llmSw.elapsedMilliseconds;
+            liveText.write(tok);
+            sentenceBuf.write(tok);
+            final current = liveText.toString().trimLeft();
+            if (current.isNotEmpty) {
+              lastReply.value = current;
+              statusText.value = current;
+            }
+            final pending = sentenceBuf.toString();
+            final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
+            if (match != null && match.group(1)!.trim().length >= 16) {
+              final chunk = match.group(1)!;
+              sentenceBuf
+                ..clear()
+                ..write(pending.substring(match.end));
+              enqueueSentence(chunk);
+            }
+          },
         );
+        llmSw.stop();
+        llmTotalMs = llmSw.elapsedMilliseconds;
+        lastReply.value = reply;
+        statusText.value = reply;
+        final tail = sentenceBuf.toString().trim();
+        if (tail.isNotEmpty) {
+          enqueueSentence(tail, force: true);
+        } else if (!queuedAnySpeech && speakReply) {
+          enqueueSentence(reply, force: true);
+        }
+        await ttsChain;
       }
     }
 
-    lastReply.value = reply;
-    holoState.value = AssistantHoloState.speaking;
-    statusText.value = reply;
-    if (speakReply) await _speakGuarded(reply);
+    turnWatch.stop();
+    debugPrint(
+      'NORYX-PERF asr=${asrMs}ms spk=${spkMs}ms router=${routerMs}ms '
+      'llm_ttft=${llmTtftMs}ms llm_total=${llmTotalMs}ms tts_first=${firstTtsMs}ms '
+      'turn_total=${turnWatch.elapsedMilliseconds}ms',
+    );
     return (transcript: rawTranscript.trim(), reply: reply, callPrompt: null);
   }
 
@@ -930,7 +1188,7 @@ class NoryxVoiceAssistantService {
     return out;
   }
 
-  Future<({String encoder, String decoder, String tokens})?> _findAsrModel() async {
+  Future<_AsrDescriptor?> _findAsrModel() async {
     final support = await getApplicationSupportDirectory();
     final asrRoot = Directory(p.join(support.path, 'models', 'asr'));
     if (!await asrRoot.exists()) return null;
@@ -940,15 +1198,67 @@ class NoryxVoiceAssistantService {
       dirs.sort((a, b) => p.basename(a.path) == selectedId ? -1 : p.basename(b.path) == selectedId ? 1 : 0);
     }
     for (final dir in dirs) {
+      final id = p.basename(dir.path);
       final files = dir.listSync(followLinks: false).whereType<File>().toList();
+      // 1. Moonshine Tiny/Base (.ort variable-length encoder — fastest EN)
+      final msEnc = files.where((f) => p.basename(f.path) == 'encoder_model.ort').firstOrNull;
+      final msDec = files.where((f) => p.basename(f.path) == 'decoder_model_merged.ort').firstOrNull;
+      final plainTok = files.where((f) => p.basename(f.path) == 'tokens.txt').firstOrNull;
+      if (msEnc != null && msDec != null && plainTok != null) {
+        return _AsrDescriptor(
+          kind: 'moonshine',
+          id: id,
+          encoder: msEnc.path,
+          decoder: msDec.path,
+          tokens: plainTok.path,
+        );
+      }
+      // 2. SenseVoice INT8 (non-autoregressive — ~10x faster than Whisper)
+      final svModel = files.where((f) => p.basename(f.path) == 'model.int8.onnx').firstOrNull;
+      if (svModel != null && plainTok != null) {
+        return _AsrDescriptor(
+          kind: 'sensevoice',
+          id: id,
+          encoder: '',
+          model: svModel.path,
+          tokens: plainTok.path,
+        );
+      }
+      // 3. Whisper Tiny/Base INT8 (Hindi / Marathi / Hinglish / EN)
       final enc = files.where((f) => p.basename(f.path).endsWith('-encoder.int8.onnx')).firstOrNull;
       final dec = files.where((f) => p.basename(f.path).endsWith('-decoder.int8.onnx')).firstOrNull;
       final tok = files.where((f) => p.basename(f.path).endsWith('-tokens.txt')).firstOrNull;
       if (enc != null && dec != null && tok != null) {
-        return (encoder: enc.path, decoder: dec.path, tokens: tok.path);
+        return _AsrDescriptor(
+          kind: 'whisper',
+          id: id,
+          encoder: enc.path,
+          decoder: dec.path,
+          tokens: tok.path,
+        );
       }
     }
     return null;
+  }
+
+  Future<String> _findVadModelPath() async {
+    final support = await getApplicationSupportDirectory();
+    final vadRoot = Directory(p.join(support.path, 'models', 'vad'));
+    if (!await vadRoot.exists()) return '';
+    final preferred = await LocalRuntimePreferences.instance.readSelectedRoleModel(ModelRole.vad);
+    final files = vadRoot.listSync(followLinks: false).whereType<File>().where((f) {
+      final n = p.basename(f.path).toLowerCase();
+      return n.endsWith('.onnx') && n.contains('silero');
+    }).toList();
+    if (files.isEmpty) return '';
+    if (preferred != null) {
+      files.sort((a, b) {
+        final am = p.basename(a.path).contains(preferred) ? 0 : 1;
+        final bm = p.basename(b.path).contains(preferred) ? 0 : 1;
+        return am.compareTo(bm);
+      });
+    }
+    return files.first.path;
   }
 
   Future<void> dismissOverlay() async {

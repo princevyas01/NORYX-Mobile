@@ -163,9 +163,9 @@ const List<RecommendedGgufModel> kRecommendedGgufModels = [
     approxSizeBytes: 1117320736,
     estimatedPeakRamBytes: 1750 * 1024 * 1024,
     license: 'Apache-2.0',
-    languages: 'English · Hindi · Hinglish · Multilingual',
+    languages: 'English · Hindi · Hinglish · Multilingual (151k vocab)',
     summary:
-        'Best balance of quality & speed on 7–8 GiB phones (close heavy apps if free RAM < 3.2 GiB).',
+        'Recommended for stronger intent understanding & Hinglish/Marathi context (151,936-token vocabulary). Fits 7–8 GiB phones; close heavy apps if free RAM < 3.2 GiB.',
   ),
   RecommendedGgufModel(
     id: 'qwen2.5-3b-q4km',
@@ -243,6 +243,47 @@ const List<ModelCatalogEntry> kRecommendedRoleModels = [
   ),
 
   // --- SPEECH RECOGNITION (ASR) ---
+  ModelCatalogEntry(
+    id: 'asr-moonshine-tiny-en-int8',
+    role: ModelRole.asr,
+    name: 'Moonshine Tiny EN (quantized, fastest)',
+    fileName: 'sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27.tar.bz2',
+    approxSizeBytes: 29858559,
+    expectedSha256: '9ec31b342d8fa3240c3b81b8f82e1cf7e3ac467c93ca5a999b741d5887164f8d',
+    license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
+    languages: 'English (ultra-fast variable-length encoder)',
+    summary:
+        'Recommended for fastest voice commands (~28.5 MiB). Unlike Whisper, compute scales with actual speech length instead of padding every clip to 30 seconds.',
+    extractFileNames: [
+      'encoder_model.ort',
+      'decoder_model_merged.ort',
+      'tokens.txt',
+    ],
+    maxExtractedBytes: 128 * 1024 * 1024,
+  ),
+  ModelCatalogEntry(
+    id: 'asr-sense-voice-int8',
+    role: ModelRole.asr,
+    name: 'SenseVoice Small (int8, ultra-fast)',
+    fileName: 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2',
+    format: ModelPackageFormat.tarBz2RolePack,
+    downloadUrl:
+        'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2',
+    approxSizeBytes: 165783878,
+    expectedSha256: '7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63',
+    license: 'MIT / FunAudioLLM (sherpa-onnx)',
+    languages: 'English · Chinese · Japanese · Korean · Cantonese',
+    summary:
+        'Non-autoregressive encoder (~158 MiB archive) — ~10x faster than Whisper on short commands with built-in punctuation/ITN. Use Whisper for Hindi/Marathi.',
+    extractFileNames: [
+      'model.int8.onnx',
+      'tokens.txt',
+    ],
+    maxExtractedBytes: 320 * 1024 * 1024,
+  ),
   ModelCatalogEntry(
     id: 'asr-whisper-tiny-int8',
     role: ModelRole.asr,

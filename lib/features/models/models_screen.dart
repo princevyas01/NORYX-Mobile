@@ -399,10 +399,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
       await _refreshInventory();
       final runtimeNote = switch (entry.role) {
         ModelRole.kws => 'Auto-connected to Home → Arm Hey NORYX & Security Centre.',
-        ModelRole.asr => 'Auto-connected for offline speech-to-text commands.',
+        ModelRole.asr => 'Auto-connected (Moonshine / SenseVoice / Whisper offline).',
         ModelRole.speaker => 'Auto-connected for 5-sample owner voice enrollment in Security Centre.',
         ModelRole.tts => 'Auto-connected for neural voice replies with bundled lexicon.',
-        ModelRole.vad => 'SHA-256 verified and stored (RMS speech trim is active).',
+        ModelRole.vad => 'Auto-connected for Silero speech denoising before transcription.',
         ModelRole.llm => 'Auto-connected for on-demand local reasoning.',
       };
       _setStatus('Downloaded and connected "${entry.name}". $runtimeNote');
@@ -547,18 +547,18 @@ class _ModelsScreenState extends State<ModelsScreen> {
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.asr,
-                    badge: 'WHISPER FFI LIVE',
+                    badge: 'MOONSHINE / WHISPER LIVE',
                     badgeColor: NoryxTheme.success,
                     subtitle:
-                        'Multilingual offline speech-to-text (English, Hindi, Marathi, Hinglish) executed via sherpa-onnx when Hey NORYX wakes.',
+                        'Moonshine Tiny EN (~28 MB) & SenseVoice INT8 give ultra-fast English commands. Whisper Tiny/Base handle Hindi, Marathi & Hinglish.',
                   ),
                   const SizedBox(height: 12),
                   _roleCatalogCard(
                     role: ModelRole.vad,
-                    badge: 'VERIFIED STORAGE',
-                    badgeColor: NoryxTheme.muted,
+                    badge: 'SILERO VAD LIVE',
+                    badgeColor: NoryxTheme.success,
                     subtitle:
-                        'Detects speech start/end locally (RMS trim currently active; Silero ONNX model ready for swap).',
+                        'Strips background noise & silence locally inside the ASR worker before decoding so commands finish faster and cleaner.',
                   ),
                   const SizedBox(height: 12),
                   _roleCatalogCard(

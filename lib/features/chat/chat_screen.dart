@@ -142,13 +142,51 @@ class _ChatScreenState extends State<ChatScreen> {
             await _speakReply(result.message);
           } else {
             if (_localLlm.activePath != selectedPath) {
-              _add(false, 'Loading your selected local model on demand. No network request will be made.');
+              _add(false, 'Loading local model…');
               await _localLlm.load(selectedPath);
             }
-            final answer = await _localLlm.generate(text);
+            final assistantIndex = _messages.length;
+            _add(false, 'Thinking…');
+            final buffer = StringBuffer();
+            final spokenSoFar = StringBuffer();
+            Future<void> ttsChain = Future<void>.value();
+            void enqueueSpeech(String chunk, {bool force = false}) {
+              if (!_tts.voiceRepliesEnabled.value) return;
+              final clean = chunk.trim();
+              if (clean.isEmpty) return;
+              if (!force && clean.length < 18) return;
+              ttsChain = ttsChain.then((_) => _speakReply(clean)).catchError((_) {});
+            }
+
+            final answer = await _localLlm.generate(
+              text,
+              onToken: (tok) {
+                buffer.write(tok);
+                spokenSoFar.write(tok);
+                final currentText = buffer.toString().trimLeft();
+                if (mounted && assistantIndex < _messages.length) {
+                  setState(() {
+                    _messages[assistantIndex] = (user: false, text: currentText.isEmpty ? 'Thinking…' : currentText);
+                  });
+                }
+                final pending = spokenSoFar.toString();
+                final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
+                if (match != null && match.group(1)!.trim().length >= 16) {
+                  final sentence = match.group(1)!;
+                  spokenSoFar
+                    ..clear()
+                    ..write(pending.substring(match.end));
+                  enqueueSpeech(sentence);
+                }
+              },
+            );
             final reply = answer.isEmpty ? 'The local model returned no text.' : answer;
-            _add(false, reply);
-            await _speakReply(reply);
+            if (mounted && assistantIndex < _messages.length) {
+              setState(() => _messages[assistantIndex] = (user: false, text: reply));
+            }
+            final tail = spokenSoFar.toString().trim();
+            if (tail.isNotEmpty) enqueueSpeech(tail, force: true);
+            await ttsChain;
           }
         } catch (error) {
           final msg = 'Local inference failed. No automatic cloud fallback was attempted. Details: $error';
@@ -156,7 +194,8 @@ class _ChatScreenState extends State<ChatScreen> {
           await _speakReply('Local inference failed.');
         }
       } else {
-        if (_localLlm.isLoaded) await _localLlm.unload();
+        // Keep a warm LLM resident within its 90 s RAM-guarded idle TTL so
+        // following an app launch or battery check with a question stays fast.
         _add(false, result.message);
         await _speakReply(result.message);
       }
@@ -257,6 +296,13 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _busy = true);
 
     try {
+      if (GeminiService.isPrivacyShutdownActive) {
+        _add(
+          false,
+          'Gemini is completely shut down while continuous listening, calling, or app actions are active. Stop Hey NORYX listening first to send a manual text-only Gemini request.',
+        );
+        return;
+      }
       final enabled = await _gemini.isEnabled();
       if (!mounted) return;
       if (!enabled) {

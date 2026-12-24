@@ -13,6 +13,7 @@ import '../models/kws_model_pack.dart';
 import '../models/noryx_state.dart';
 import '../models/recommended_model_catalog.dart';
 import '../models/speaker_model_pack.dart';
+import 'android_bridge.dart';
 import 'gguf_inspector.dart';
 import 'runtime_journal.dart';
 
@@ -525,12 +526,20 @@ class ModelStore {
     return files;
   }
 
-  static Future<String> _sha256FileInIsolate(String filePath) =>
-      Isolate.run<String>(() async {
-        final file = File(filePath);
-        final digest = await sha256.bind(file.openRead()).first;
-        return digest.toString();
-      });
+  static Future<String> _sha256FileInIsolate(String filePath) async {
+    if (Platform.isAndroid) {
+      try {
+        return await AndroidBridge().sha256File(filePath);
+      } catch (_) {
+        // Fall back to pure-Dart isolate hashing only if platform channel is unavailable (e.g. tests).
+      }
+    }
+    return Isolate.run<String>(() async {
+      final file = File(filePath);
+      final digest = await sha256.bind(file.openRead()).first;
+      return digest.toString();
+    });
+  }
 
   /// Explicitly user-initiated HTTPS download for a GGUF local language model.
   ///
@@ -853,7 +862,7 @@ class ModelStore {
       for (final name in extractedRelPaths) {
         final file = File(p.join(stage.path, name));
         final stat = await file.stat();
-        final digest = (await sha256.bind(file.openRead()).first).toString();
+        final digest = await _sha256FileInIsolate(file.path);
         records.add(ModelFileRecord(name: name, sha256: digest, bytes: stat.size, path: name));
       }
 
@@ -938,7 +947,7 @@ class ModelStore {
       for (final rel in extractedRelPaths) {
         final file = File(p.join(stage.path, rel));
         final stat = await file.stat();
-        final digest = (await sha256.bind(file.openRead()).first).toString();
+        final digest = await _sha256FileInIsolate(file.path);
         records.add(ModelFileRecord(name: rel, sha256: digest, bytes: stat.size, path: rel));
       }
 

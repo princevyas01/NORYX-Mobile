@@ -94,6 +94,33 @@ class GeminiService {
   static final RegExp _validationRequestIdPattern =
       RegExp(r'^[A-Za-z0-9._:-]{1,112}$');
 
+  /// Hard privacy kill-switch: while continuous wake-word listening, voice
+  /// capture, calling, or app-launch scripts are active, Gemini refuses to even
+  /// read the stored API key from SecureStore or dispatch any network request.
+  static int _privateScopeDepth = 0;
+  static bool Function()? externalPrivacyLock;
+
+  static bool get isPrivacyShutdownActive =>
+      _privateScopeDepth > 0 || (externalPrivacyLock?.call() ?? false);
+
+  static Future<T> runWithPrivacyLock<T>(Future<T> Function() action) async {
+    _privateScopeDepth++;
+    try {
+      return await action();
+    } finally {
+      _privateScopeDepth = (_privateScopeDepth - 1).clamp(0, 1 << 20);
+    }
+  }
+
+  void _requireGeminiPrivacyClear() {
+    if (isPrivacyShutdownActive) {
+      throw StateError(
+        'Gemini API key is shut down while continuous listening, calling, or app actions are active. '
+        'No credential was read and no network request was made.',
+      );
+    }
+  }
+
   static const int maximumConsentPayloadBytes = 64 * 1024;
   static const int maximumConsentReasonCharacters = 240;
   static const int maximumApiKeyCharacters = 512;
@@ -189,6 +216,7 @@ class GeminiService {
       now: now,
     );
 
+    _requireGeminiPrivacyClear();
     if (!await _secure.isGeminiEnabled()) {
       throw StateError(
         'Gemini integration is disabled. Enable it in Gemini settings before validating the key.',
@@ -201,6 +229,7 @@ class GeminiService {
     }
 
     // Re-check immediately before network dispatch so a concurrent disable takes effect.
+    _requireGeminiPrivacyClear();
     if (!await _secure.isGeminiEnabled()) {
       throw StateError(
         'Gemini integration was disabled. No network request was made.',
@@ -271,6 +300,7 @@ class GeminiService {
       throw StateError('Cloud consent expired or has an invalid approval time.');
     }
 
+    _requireGeminiPrivacyClear();
     // All validation and replay consumption happen before the first await.
     // Expired IDs are pruned; a saturated registry blocks new requests rather
     // than evicting an ID that could still represent a valid consumed grant.
@@ -286,6 +316,7 @@ class GeminiService {
       );
     }
 
+    _requireGeminiPrivacyClear();
     final key = await _secure.readGeminiKey();
     if (key == null || key.isEmpty) {
       throw StateError('Configure a Gemini API key first.');
@@ -304,6 +335,7 @@ class GeminiService {
     });
 
     // Check again after asynchronous storage/journal work and immediately before dispatch.
+    _requireGeminiPrivacyClear();
     if (!await _secure.isGeminiEnabled()) {
       throw StateError(
         'Gemini integration was disabled. No network request was made.',

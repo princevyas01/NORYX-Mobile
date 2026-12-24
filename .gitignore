@@ -25,3 +25,5 @@ test-artifacts/
 
 __pycache__/
 *.py[cod]
+
+**/.cxx/

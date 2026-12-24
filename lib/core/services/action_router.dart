@@ -4,6 +4,7 @@ import '../models/noryx_state.dart';
 import '../storage/noryx_database.dart';
 import 'action_security_service.dart';
 import 'android_bridge.dart';
+import 'gemini_service.dart';
 import 'runtime_journal.dart';
 
 typedef ActionAuditWriter = Future<void> Function(
@@ -64,8 +65,10 @@ class ActionRouter {
   static const _apps = <String, String>{
     'whatsapp': 'com.whatsapp',
     'whats app': 'com.whatsapp',
+    'wa': 'com.whatsapp',
     'youtube': 'com.google.android.youtube',
     'you tube': 'com.google.android.youtube',
+    'yt': 'com.google.android.youtube',
     'chrome': 'com.android.chrome',
     'google chrome': 'com.android.chrome',
     'browser': 'com.android.chrome',
@@ -111,11 +114,25 @@ class ActionRouter {
       RegExp(r'^(?:noryx|norix|norax)\s*[,.:;!?-]+\s*', caseSensitive: false),
       '',
     );
-    // Strip polite filler prefixes.
-    text = text.replaceFirst(
-      RegExp(r'^(?:please|kindly|can you|could you|would you|will you|just)\s+(?:please\s+)?', caseSensitive: false),
-      '',
+    // Strip repeated polite English/Hinglish/Marathi filler prefixes & trailing particles.
+    final leadFiller = RegExp(
+      r'^(?:hey|hi|ok|okay|please|kindly|can you|could you|would you|will you|just|yaar|bhai|arre|are|bro|sun|suno|zara|thoda|ek kaam kar)\b\s*[,.:;!?-]*\s*',
+      caseSensitive: false,
     );
+    var prevText = '';
+    while (text != prevText) {
+      prevText = text;
+      text = text.replaceFirst(leadFiller, '');
+    }
+    final trailFiller = RegExp(
+      r'\s+(?:please|yaar|bhai|na|bro|zara)$',
+      caseSensitive: false,
+    );
+    prevText = '';
+    while (text != prevText) {
+      prevText = text;
+      text = text.replaceFirst(trailFiller, '');
+    }
     // Strip leading/trailing quotes and punctuation.
     text = text.replaceAll(RegExp(r'^[“”"\x27.,!?;:\s-]+|[“”"\x27.,!?;:\s-]+$'), '').trim();
     // Strip stray comma right after Whisper command verb ("Play, Kesariya." -> "Play Kesariya").
@@ -123,36 +140,51 @@ class ActionRouter {
       RegExp(r'^(play|open|launch|start|call|phone|dial|ring)[,;:]+\s+', caseSensitive: false),
       (m) => '${m.group(1)} ',
     );
-    // Normalize Hinglish "torch/flashlight jalao | band karo".
-    if (RegExp(r'^(?:torch|flashlight|flash)\s+(?:jalao|chalu karo|on karo)$', caseSensitive: false).hasMatch(text)) {
+    // Normalize Hinglish/Marathi "torch/flashlight/light jalao | band karo".
+    if (RegExp(r'^(?:torch|flashlight|flash|light)\s+(?:jalao|chalu karo|chalu kar|on karo|on kar|lav)$', caseSensitive: false).hasMatch(text)) {
       return 'turn on flashlight';
     }
-    if (RegExp(r'^(?:torch|flashlight|flash)\s+(?:band karo|bujhao|off karo)$', caseSensitive: false).hasMatch(text)) {
+    if (RegExp(r'^(?:torch|flashlight|flash|light)\s+(?:band karo|band kar|bujhao|off karo|off kar)$', caseSensitive: false).hasMatch(text)) {
       return 'turn off flashlight';
     }
-    // Normalize Hinglish "X ko call karo" -> "call X".
+    // Normalize Hinglish/Marathi "X ko/la [zara] call/phone/dial [karo/kar/laga/lagao]".
     final hinglishCall = RegExp(
-      r'^(.+?)\s+(?:ko|la)\s+(?:call|phone|dial)\s*(?:karo|kara|karna|laga|lagao)?$',
+      r'^(.+?)\s+(?:ko|la)\s+(?:zara\s+|thoda\s+)?(?:call|phone|dial|ring)\s*(?:karo|kara|karna|kar|laga|lagao|laga do|lagana)?$',
       caseSensitive: false,
     ).firstMatch(text);
     if (hinglishCall != null) {
       return 'call ${hinglishCall.group(1)!.trim()}';
     }
-    // Normalize Hinglish "X kholo" -> "open X".
+    // Normalize Hinglish/Marathi "X [zara] kholo / khol do / open kar / chalu karo" -> "open X".
     final hinglishOpen = RegExp(
-      r'^(.+?)\s+(?:kholo|khol|chalu karo|start karo)$',
+      r'^(.+?)\s+(?:zara\s+|thoda\s+)?(?:kholo|khol do|khol|open karo|open kar|chalu karo|chalu kar|start karo|start kar)$',
       caseSensitive: false,
     ).firstMatch(text);
     if (hinglishOpen != null) {
       return 'open ${hinglishOpen.group(1)!.trim()}';
     }
-    // Normalize Hinglish "X bajao / chalao / play karo" -> "play X".
+    // Normalize Hinglish "gaana baja X" / "X bajao / chalao / lagao / play karo" -> "play X".
+    final hinglishLeadPlay = RegExp(
+      r'^(?:gaana|gana|song|music)\s+(?:baja|bajao|chalao|lagao|play)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(text);
+    if (hinglishLeadPlay != null) {
+      return 'play ${hinglishLeadPlay.group(1)!.trim()}';
+    }
     final hinglishPlay = RegExp(
-      r'^(.+?)\s+(?:bajao|chalao|lagao|play karo)$',
+      r'^(.+?)\s+(?:bajao|baja|baja do|chalao|lagao|play karo|play kar)$',
       caseSensitive: false,
     ).firstMatch(text);
     if (hinglishPlay != null) {
       return 'play ${hinglishPlay.group(1)!.trim()}';
+    }
+    // Normalize Hinglish "note likh / likh lo X" -> "create a note X".
+    final hinglishNote = RegExp(
+      r'^(?:note\s+likh(?:\s+lo|\s+do)?|likh\s+lo|yaad\s+rakhna)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(text);
+    if (hinglishNote != null) {
+      return 'create a note ${hinglishNote.group(1)!.trim()}';
     }
     return text;
   }
@@ -257,12 +289,112 @@ class ActionRouter {
   Future<ActionResult> execute(
     String raw, {
     required ActionPrincipal principal,
+  }) =>
+      GeminiService.runWithPrivacyLock(
+        () => _executeLocked(raw, principal: principal),
+      );
+
+  Future<ActionResult> _executeLocked(
+    String raw, {
+    required ActionPrincipal principal,
   }) async {
     final command = normalizeSpokenCommand(raw);
     if (command.isEmpty) {
       return const ActionResult(message: 'Enter a command.');
     }
     final lower = command.toLowerCase();
+
+    // Instant <5 ms offline responses for everyday clock & small-talk phrases
+    // so common queries never wait on the local LLM.
+    if (RegExp(r'^(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening)|namaste)$').hasMatch(lower)) {
+      return const ActionResult(message: 'Hey! I am listening. How can I help?');
+    }
+    if (RegExp(r'^(?:thanks|thank you|thx|cheers|shukriya|dhanyavad)$').hasMatch(lower)) {
+      return const ActionResult(message: 'You are welcome.');
+    }
+    if (RegExp(r'^(?:how are you|how r u|kaise ho)$').hasMatch(lower)) {
+      return const ActionResult(message: 'Doing great and running locally on your phone. What do you need?');
+    }
+    if (RegExp(r'^(?:who are you|what is your name|what\x27s your name)$').hasMatch(lower)) {
+      return const ActionResult(message: 'I am NORYX, your private offline assistant.');
+    }
+    if (RegExp(r'^(?:what can you do|help|commands|scripts)$').hasMatch(lower)) {
+      return const ActionResult(
+        message: 'Instant offline commands: open apps, play music on SpinWave, call saved contacts, check battery, RAM, storage, phone status, morning briefing, sleep mode, time, date, flashlight, save or search notes, and read screen. Anything else runs on your local AI model.',
+      );
+    }
+    if (RegExp(r'^(?:good night|sleep mode|night mode)$').hasMatch(lower)) {
+      await _authorize(principal, ActionCapability.openAndroidSettings);
+      try {
+        await _bridge.setTorch(false);
+      } catch (_) {}
+      return const ActionResult(message: 'Good night. Flashlight is off and NORYX is standing by locally.');
+    }
+    if (RegExp(r'^(?:morning briefing|daily briefing|brief me|daily summary|status report|phone status|system status|device info|phone specs)$').hasMatch(lower)) {
+      await _authorize(principal, ActionCapability.readDeviceDiagnostics);
+      final device = await _perform(
+        principal,
+        ActionCapability.readDeviceDiagnostics,
+        _bridge.getDeviceInfo,
+      );
+      final now = DateTime.now();
+      final hour12 = now.hour == 0 ? 12 : (now.hour > 12 ? now.hour - 12 : now.hour);
+      final minStr = now.minute.toString().padLeft(2, '0');
+      final period = now.hour >= 12 ? 'PM' : 'AM';
+      final availGb = (device.availableRamBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      final totalGb = (device.totalRamBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      final freeStorageGb = (device.freeStorageBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      final bat = device.batteryPercent < 0 ? 'unknown' : '${device.batteryPercent} percent';
+      return ActionResult(
+        message: 'It is $hour12:$minStr $period. Battery is $bat. Free RAM is $availGb of $totalGb gigabytes, and free storage is $freeStorageGb gigabytes.',
+        data: device,
+      );
+    }
+    if (RegExp(r'^(?:check (?:my )?(?:ram|memory)|free ram|how much ram|ram kitna(?: free)? hai|memory status)$').hasMatch(lower)) {
+      await _authorize(principal, ActionCapability.readDeviceDiagnostics);
+      final device = await _perform(
+        principal,
+        ActionCapability.readDeviceDiagnostics,
+        _bridge.getDeviceInfo,
+      );
+      final availGb = (device.availableRamBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      final totalGb = (device.totalRamBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      return ActionResult(
+        message: 'You have $availGb gigabytes of free RAM out of $totalGb gigabytes.',
+        data: device,
+      );
+    }
+    if (RegExp(r'^(?:check (?:my )?storage|free storage|how much storage|how much space(?: is left)?|space left|storage status)$').hasMatch(lower)) {
+      await _authorize(principal, ActionCapability.readDeviceDiagnostics);
+      final device = await _perform(
+        principal,
+        ActionCapability.readDeviceDiagnostics,
+        _bridge.getDeviceInfo,
+      );
+      final freeStorageGb = (device.freeStorageBytes / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      return ActionResult(
+        message: 'You have $freeStorageGb gigabytes of free storage.',
+        data: device,
+      );
+    }
+    if (RegExp(r'^(?:what(?:\x27s| is) the time|what time(?: is it)?|tell me the time|current time|time|time kya hua|kitne baje hai)$').hasMatch(lower)) {
+      final now = DateTime.now();
+      final hour12 = now.hour == 0 ? 12 : (now.hour > 12 ? now.hour - 12 : now.hour);
+      final minStr = now.minute.toString().padLeft(2, '0');
+      final period = now.hour >= 12 ? 'PM' : 'AM';
+      return ActionResult(message: 'It is $hour12:$minStr $period.');
+    }
+    if (RegExp(r'^(?:what(?:\x27s| is) (?:the |today(?:\x27s)? )?(?:date|day)|today(?:\x27s)? (?:date|day)|what day is (?:it|today)|date|day|aaj kya date hai|aaj kaun sa din hai)$').hasMatch(lower)) {
+      final now = DateTime.now();
+      const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+      const months = [
+        'January', 'February', 'March', 'April', 'May', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December',
+      ];
+      return ActionResult(
+        message: 'Today is ${days[now.weekday - 1]}, ${months[now.month - 1]} ${now.day}.',
+      );
+    }
 
     final torchOn = RegExp(
       r'^(?:turn|switch)\s+on\s+(?:the\s+)?(?:torch|flashlight|flash)$|^(?:torch|flashlight)\s+on$',
@@ -329,13 +461,6 @@ class ActionRouter {
     if (open != null) {
       final target = open.group(1)!.trim().toLowerCase();
       final package = _apps[target];
-      if (package == null) {
-        return ActionResult(
-          message:
-              'App "$target" is not in the current safe launch allowlist.',
-        );
-      }
-
       await _authorize(principal, ActionCapability.launchAllowlistedApp);
       if (package == 'android.settings.SETTINGS') {
         await _handoff(
@@ -343,14 +468,29 @@ class ActionRouter {
           ActionCapability.launchAllowlistedApp,
           () => _bridge.openSettings('general'),
         );
-      } else {
+        return const ActionResult(message: 'Opening settings.');
+      }
+      if (package != null) {
         await _handoff(
           principal,
           ActionCapability.launchAllowlistedApp,
           () => _bridge.launchApp(package),
         );
+        return ActionResult(message: 'Opening $target.');
       }
-      return ActionResult(message: 'Opening $target.');
+      // Fuzzy-launch ANY installed launcher app on the phone (Instagram,
+      // Telegram, Spotify, Calculator, Camera, Paytm, etc.) without an LLM.
+      final launchedLabel = await _perform<String?>(
+        principal,
+        ActionCapability.launchAllowlistedApp,
+        () => _bridge.launchAppByName(target),
+      );
+      if (launchedLabel != null && launchedLabel.isNotEmpty) {
+        return ActionResult(message: 'Opening $launchedLabel.');
+      }
+      return ActionResult(
+        message: 'I couldn’t find an installed app named "$target".',
+      );
     }
 
     final noteCreate = RegExp(
@@ -413,6 +553,11 @@ class ActionRouter {
 
     if (lower == 'battery' ||
         lower.contains('battery status') ||
+        lower.contains('battery level') ||
+        lower.contains('battery percentage') ||
+        lower.contains('how much battery') ||
+        lower.contains('how much charge') ||
+        lower.contains('kitni battery') ||
         lower.contains('check my battery')) {
       await _authorize(principal, ActionCapability.readDeviceDiagnostics);
       final device = await _perform(
@@ -592,11 +737,107 @@ class ActionRouter {
       return ActionResult(message: 'Opened ${settingMatch.key} settings.');
     }
 
+    // Flexible vocabulary/order fallback for scrambled English, Hinglish, and
+    // Marathi commands ("agar sentences idhar-udhar ho gaye") so everyday
+    // requests execute in <2 ms without needing the LLM.
+    final flexible = _rewriteFlexibleIntent(lower);
+    if (flexible != null && flexible != lower) {
+      return execute(flexible, principal: principal);
+    }
+
     return const ActionResult(
       handled: false,
       message:
-          'No deterministic local phone action matched that command. Load a compatible GGUF model for private reasoning, or explicitly choose Gemini and review its per-task consent dialog.',
+          'No local command matched that sentence. Load a local GGUF model for open-ended questions, or explicitly tap Ask Gemini.',
     );
+  }
+
+  /// Rewrites scrambled/colloquial English, Hinglish, and Marathi sentences
+  /// into canonical script commands in <1 ms (zero LLM needed).
+  static String? _rewriteFlexibleIntent(String lower) {
+    final tokens = lower
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .split(RegExp(r'\s+'))
+        .where((t) => t.isNotEmpty)
+        .toSet();
+    if (tokens.isEmpty) return null;
+
+    if (tokens.contains('battery') || tokens.contains('charge')) {
+      if (tokens.any((t) => const {'kitni', 'kitna', 'check', 'status', 'level', 'percent', 'percentage', 'bachi', 'left', 'how'}.contains(t))) {
+        return 'battery';
+      }
+    }
+    if (tokens.any((t) => const {'ram', 'memory'}.contains(t)) &&
+        tokens.any((t) => const {'kitna', 'kitni', 'free', 'khali', 'check', 'status', 'how', 'bacha', 'available'}.contains(t))) {
+      return 'check ram';
+    }
+    if (tokens.any((t) => const {'storage', 'space', 'jagah'}.contains(t)) &&
+        tokens.any((t) => const {'kitna', 'kitni', 'free', 'khali', 'check', 'status', 'how', 'bachi', 'left'}.contains(t))) {
+      return 'check storage';
+    }
+    if (tokens.any((t) => const {'time', 'baje', 'clock', 'samay'}.contains(t)) &&
+        tokens.any((t) => const {'what', 'tell', 'kya', 'kitne', 'hua', 'is', 'abhi', 'current'}.contains(t))) {
+      return 'what time is it';
+    }
+    if (tokens.any((t) => const {'date', 'din', 'day', 'tarikh', 'taarikh'}.contains(t)) &&
+        tokens.any((t) => const {'what', 'today', 'aaj', 'kya', 'kaun', 'is'}.contains(t))) {
+      return 'what day is today';
+    }
+    if (tokens.any((t) => const {'brief', 'briefing', 'summary', 'routine', 'report'}.contains(t)) &&
+        tokens.any((t) => const {'morning', 'daily', 'status', 'phone', 'me', 'bata', 'batao', 'give'}.contains(t))) {
+      return 'morning briefing';
+    }
+    if (tokens.any((t) => const {'torch', 'flashlight', 'flash', 'light'}.contains(t))) {
+      if (tokens.any((t) => const {'off', 'band', 'bujhao', 'close', 'stop'}.contains(t))) {
+        return 'turn off flashlight';
+      }
+      if (tokens.any((t) => const {'on', 'jalao', 'chalu', 'start', 'open', 'lav'}.contains(t))) {
+        return 'turn on flashlight';
+      }
+    }
+    if (tokens.contains('screen') &&
+        tokens.any((t) => const {'read', 'padh', 'padho', 'summarize', 'bata', 'batao', 'whats'}.contains(t))) {
+      return 'read the screen';
+    }
+    if (tokens.any((t) => const {'wifi', 'wi-fi'}.contains(t)) &&
+        tokens.any((t) => const {'open', 'khol', 'kholo', 'setting', 'settings'}.contains(t))) {
+      return 'open wifi';
+    }
+    if (tokens.contains('bluetooth') &&
+        tokens.any((t) => const {'open', 'khol', 'kholo', 'setting', 'settings'}.contains(t))) {
+      return 'open bluetooth';
+    }
+    if (tokens.any((t) => const {'notification', 'notifications'}.contains(t)) &&
+        tokens.any((t) => const {'open', 'khol', 'kholo', 'setting', 'settings'}.contains(t))) {
+      return 'open notifications';
+    }
+    if (tokens.any((t) => const {'permission', 'permissions'}.contains(t)) &&
+        tokens.any((t) => const {'open', 'khol', 'kholo', 'setting', 'settings'}.contains(t))) {
+      return 'open app permissions';
+    }
+    if (tokens.contains('accessibility') &&
+        tokens.any((t) => const {'open', 'khol', 'kholo', 'setting', 'settings'}.contains(t))) {
+      return 'open accessibility settings';
+    }
+    // Scrambled call phrases ("dad ko phone zara lagao" / "ring please mummy").
+    final callMatch = RegExp(
+      r'\b(?:call|phone|dial|ring)\b\s+(?:to\s+|my\s+|zara\s+|please\s+)?([a-z0-9+][a-z0-9\s+.-]{1,30})$',
+      caseSensitive: false,
+    ).firstMatch(lower);
+    if (callMatch != null && !lower.startsWith('call ')) {
+      final who = callMatch.group(1)!.replaceAll(RegExp(r'\b(?:please|zara|karo|kar|lagao|laga|do|na)\b', caseSensitive: false), '').trim();
+      if (who.isNotEmpty) return 'call $who';
+    }
+    // Scrambled open phrases ("yaar instagram zara open" / "can open camera").
+    final openMatch = RegExp(
+      r'\b(?:open|launch|kholo|khol)\b\s+(?:the\s+|app\s+|zara\s+)?([a-z0-9][a-z0-9\s]{1,28})$',
+      caseSensitive: false,
+    ).firstMatch(lower);
+    if (openMatch != null && !lower.startsWith('open ')) {
+      final app = openMatch.group(1)!.replaceAll(RegExp(r'\b(?:app|please|zara|karo|kar|do|na)\b', caseSensitive: false), '').trim();
+      if (app.isNotEmpty) return 'open $app';
+    }
+    return null;
   }
 
   Future<ActionResult> confirmCall({

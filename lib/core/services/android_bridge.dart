@@ -63,7 +63,23 @@ class AndroidBridge {
     return DeviceSnapshot.fromMap(value);
   }
 
+  /// Computes SHA-256 using Android's native hardware-accelerated MessageDigest
+  /// (OpenSSL/BoringSSL ARM64 SHA2 instructions — ~300x faster than pure Dart).
+  /// Restricted strictly to files inside NORYX app-private storage.
+  Future<String> sha256File(String path) async {
+    final hex = await _channel.invokeMethod<String>('sha256File', {'path': path});
+    if (hex == null || hex.length != 64) {
+      throw PlatformException(code: 'HASH_INVALID', message: 'Native SHA-256 returned an invalid digest.');
+    }
+    return hex;
+  }
+
   Future<void> launchApp(String packageName) => _channel.invokeMethod<void>('launchApp', {'packageName': packageName});
+
+  /// Resolves and launches ANY installed launcher app by spoken name (with
+  /// fuzzy typo matching). Returns the matched app label or null if not found.
+  Future<String?> launchAppByName(String query) =>
+      _channel.invokeMethod<String>('launchAppByName', {'query': query});
 
   Future<List<ContactMatch>> resolveContacts(String query) async {
     final rows = await _channel.invokeListMethod<dynamic>('resolveContacts', {'query': query});

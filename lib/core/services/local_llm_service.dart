@@ -167,10 +167,11 @@ class LocalLlmService {
         final controller = LlamaController();
         _loading = true;
         const gpuName = 'CPU';
-        // Unknown is not the same as unavailable: this exact native artifact
-        // has not been audited for Vulkan symbols or on-device functionality.
+        // Unknown is not the same as unavailable: Vulkan remains disabled until
+        // audited on-device. CPU backend uses runtime-dispatched ARMv8.x SIMD
+        // (DOTPROD + FP16 + I8MM on supported SoCs such as SM7675).
         const bool? vulkanAvailable = null;
-        const gpuBackendStatus = 'Not audited; GPU offload disabled';
+        const gpuBackendStatus = 'CPU SIMD (runtime ARMv8.x dispatch); GPU offload disabled';
         Future<void>? nativeLoadFuture;
         var nativeLoadSettled = false;
         var nativeLoadCleanupTransferred = false;
@@ -283,11 +284,49 @@ class LocalLlmService {
     });
   }
 
+  /// Streams tokens live from the loaded GGUF model while enforcing the exact
+  /// same RAM reserve, 8-second live monitor, post-check, output cap, and 90 s
+  /// idle warm TTL as [generate]. Callers can render tokens immediately and
+  /// start TTS on the first finished sentence.
+  Stream<String> generateStream(
+    String prompt, {
+    Duration timeout = const Duration(minutes: 2),
+    int? maxTokensOverride,
+    bool conciseVoiceMode = false,
+  }) {
+    final streamController = StreamController<String>();
+    unawaited(() async {
+      try {
+        await generate(
+          prompt,
+          timeout: timeout,
+          maxTokensOverride: maxTokensOverride,
+          conciseVoiceMode: conciseVoiceMode,
+          onToken: (token) {
+            if (!streamController.isClosed) {
+              streamController.add(token);
+            }
+          },
+        );
+        if (!streamController.isClosed) {
+          await streamController.close();
+        }
+      } catch (error, stack) {
+        if (!streamController.isClosed) {
+          streamController.addError(error, stack);
+          await streamController.close();
+        }
+      }
+    }());
+    return streamController.stream;
+  }
+
   Future<String> generate(
     String prompt, {
     Duration timeout = const Duration(minutes: 2),
     int? maxTokensOverride,
     bool conciseVoiceMode = false,
+    void Function(String token)? onToken,
   }) {
     _idleUnloadTimer?.cancel();
     final operationEpoch = _invalidationEpoch;
@@ -391,7 +430,15 @@ class LocalLlmService {
               final remaining = 32000 - output.length;
               if (remaining > 0) {
                 if (token.length > remaining) outputTruncated = true;
-                output.write(token.length <= remaining ? token : token.substring(0, remaining));
+                final accepted = token.length <= remaining ? token : token.substring(0, remaining);
+                output.write(accepted);
+                if (onToken != null && accepted.isNotEmpty) {
+                  try {
+                    onToken(accepted);
+                  } catch (_) {
+                    // UI/TTS listeners must never break safety cleanup.
+                  }
+                }
               } else {
                 outputTruncated = true;
               }

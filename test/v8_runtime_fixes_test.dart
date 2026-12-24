@@ -1,7 +1,10 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:noryx_mobile/core/models/noryx_state.dart';
+import 'package:noryx_mobile/core/models/recommended_model_catalog.dart';
 import 'package:noryx_mobile/core/services/action_router.dart';
+import 'package:noryx_mobile/core/services/action_security_service.dart';
+import 'package:noryx_mobile/core/services/gemini_service.dart';
 import 'package:noryx_mobile/core/services/local_runtime_preferences.dart';
 
 class _FakeStorage implements KeyValueStorage {
@@ -72,5 +75,71 @@ void main() {
     expect(ActionRouter.normalizeSpokenCommand('Open, WhatsApp!'), 'Open WhatsApp');
     expect(ActionRouter.normalizeSpokenCommand('torch jalao'), 'turn on flashlight');
     expect(ActionRouter.normalizeSpokenCommand('flashlight band karo'), 'turn off flashlight');
+  });
+
+  test('instant offline intents answer clock and greetings without LLM', () async {
+    final router = ActionRouter();
+    final hi = await router.execute('hello', principal: ActionPrincipal.interactiveUi);
+    expect(hi.handled, isTrue);
+    final time = await router.execute('what time is it', principal: ActionPrincipal.interactiveUi);
+    expect(time.handled, isTrue);
+    expect(time.message, contains(':'));
+    final date = await router.execute('what day is today', principal: ActionPrincipal.interactiveUi);
+    expect(date.handled, isTrue);
+    expect(date.message, startsWith('Today is '));
+  });
+
+  test('flexible vocabulary matcher handles scrambled English/Hinglish/Marathi scripts without LLM', () async {
+    final router = ActionRouter();
+    expect(ActionRouter.normalizeSpokenCommand('mummy la zara call kar'), 'call mummy');
+    expect(ActionRouter.normalizeSpokenCommand('hey yaar instagram zara khol do na'), 'open instagram');
+    expect(ActionRouter.normalizeSpokenCommand('gaana baja kesariya'), 'play kesariya');
+    expect(ActionRouter.normalizeSpokenCommand('light jalao'), 'turn on flashlight');
+    expect(ActionRouter.normalizeSpokenCommand('note likh lo buy milk'), 'create a note buy milk');
+    final time = await router.execute('abhi kitne baje hai time', principal: ActionPrincipal.interactiveUi);
+    expect(time.handled, isTrue);
+    expect(time.message, contains(':'));
+    final day = await router.execute('aaj kaun sa din hai', principal: ActionPrincipal.interactiveUi);
+    expect(day.handled, isTrue);
+    expect(day.message, startsWith('Today is '));
+  });
+
+  test('fast ASR catalog includes verified Moonshine Tiny and SenseVoice INT8 packs', () {
+    final asr = catalogEntriesForRole(ModelRole.asr);
+    final moonshine = asr.firstWhere((e) => e.id == 'asr-moonshine-tiny-en-int8');
+    final senseVoice = asr.firstWhere((e) => e.id == 'asr-sense-voice-int8');
+    expect(moonshine.expectedSha256?.length, 64);
+    expect(moonshine.extractFileNames, containsAll(['encoder_model.ort', 'decoder_model_merged.ort', 'tokens.txt']));
+    expect(senseVoice.expectedSha256?.length, 64);
+    expect(senseVoice.extractFileNames, containsAll(['model.int8.onnx', 'tokens.txt']));
+  });
+
+  test('GeminiService privacy shutdown blocks API key read while listening or calling', () async {
+    final prev = GeminiService.externalPrivacyLock;
+    try {
+      GeminiService.externalPrivacyLock = () => true;
+      expect(GeminiService.isPrivacyShutdownActive, isTrue);
+      final service = GeminiService();
+      await expectLater(
+        () => service.generate(
+          consent: CloudConsentGrant(
+            taskId: 'privacy_lock_test_1',
+            exactText: 'hello',
+            reason: 'manual test',
+            approvedAt: DateTime.now(),
+          ),
+        ),
+        throwsA(isA<StateError>()),
+      );
+      service.close();
+
+      GeminiService.externalPrivacyLock = () => false;
+      await GeminiService.runWithPrivacyLock(() async {
+        expect(GeminiService.isPrivacyShutdownActive, isTrue);
+      });
+      expect(GeminiService.isPrivacyShutdownActive, isFalse);
+    } finally {
+      GeminiService.externalPrivacyLock = prev;
+    }
   });
 }

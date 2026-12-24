@@ -114,6 +114,7 @@ class MainActivity : FlutterFragmentActivity() {
             try {
                 when (call.method) {
                     "getDeviceInfo" -> result.success(getDeviceInfo())
+                    "sha256File" -> sha256File(call, result)
                     "startVoiceCapture" -> startVoiceCapture(call, result)
                     "stopVoiceCapture" -> stopVoiceCapture(call, result)
                     "playPcm" -> playPcm(call, result)
@@ -166,6 +167,7 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(null)
                     }
                     "launchApp" -> launchApp(call, result)
+                    "launchAppByName" -> launchAppByName(call, result)
                     "resolveContacts" -> resolveContacts(call, result)
                     "openDialer" -> openDialer(call, result)
                     "openSettings" -> openSettings(call, result)
@@ -193,6 +195,52 @@ class MainActivity : FlutterFragmentActivity() {
                 result.error("PERMISSION_DENIED", security.message, null)
             } catch (error: Exception) {
                 result.error("NORYX_NATIVE_ERROR", error.message ?: error.javaClass.simpleName, null)
+            }
+        }
+    }
+
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NORYX-FileHash").apply { isDaemon = true }
+    }
+
+    private fun sha256File(call: MethodCall, result: MethodChannel.Result) {
+        val rawPath = call.argument<String>("path")?.trim()
+        if (rawPath.isNullOrEmpty()) {
+            result.error("INVALID_PATH", "File path is required.", null)
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val target = java.io.File(rawPath).canonicalFile
+                val allowedRoots = listOfNotNull(
+                    filesDir?.canonicalFile,
+                    noBackupFilesDir?.canonicalFile,
+                    cacheDir?.canonicalFile,
+                )
+                val withinPrivateStorage = allowedRoots.any { root ->
+                    target.path == root.path || target.path.startsWith(root.path + java.io.File.separator)
+                }
+                if (!withinPrivateStorage || !target.isFile) {
+                    runOnUiThread {
+                        result.error("FORBIDDEN_PATH", "Only files inside NORYX app storage may be hashed.", null)
+                    }
+                    return@execute
+                }
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(1024 * 1024)
+                java.io.FileInputStream(target).use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        digest.update(buffer, 0, read)
+                    }
+                }
+                val hex = digest.digest().joinToString("") { "%02x".format(it) }
+                runOnUiThread { result.success(hex) }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    result.error("HASH_FAILED", error.message ?: "Unable to compute SHA-256.", null)
+                }
             }
         }
     }
@@ -258,6 +306,78 @@ class MainActivity : FlutterFragmentActivity() {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
         result.success(null)
+    }
+
+    private fun launchAppByName(call: MethodCall, result: MethodChannel.Result) {
+        val rawQuery = call.argument<String>("query")?.trim()?.lowercase(Locale.ROOT) ?: ""
+        val cleanQuery = rawQuery.replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
+        val compactQuery = cleanQuery.replace(" ", "")
+        if (cleanQuery.isEmpty() || compactQuery.length < 2) {
+            result.success(null)
+            return
+        }
+        val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val activities = packageManager.queryIntentActivities(launcherIntent, 0)
+        var bestPkg: String? = null
+        var bestLabel: String? = null
+        var bestScore = Int.MAX_VALUE
+
+        for (info in activities) {
+            val pkg = info.activityInfo.packageName
+            if (pkg == packageName) continue
+            val labelRaw = info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
+            val label = labelRaw.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
+            val compactLabel = label.replace(" ", "")
+            if (label.isEmpty()) continue
+
+            val score = when {
+                label == cleanQuery || compactLabel == compactQuery -> 0
+                label.startsWith(cleanQuery) || compactLabel.startsWith(compactQuery) -> 1
+                label.split(" ").any { it == cleanQuery } -> 2
+                label.contains(cleanQuery) || compactLabel.contains(compactQuery) -> 3
+                cleanQuery.length >= 4 && levenshtein(compactQuery, compactLabel) <= 2 -> 4 + levenshtein(compactQuery, compactLabel)
+                cleanQuery.length >= 4 && label.split(" ").any { it.length >= 4 && levenshtein(compactQuery, it) <= 1 } -> 5
+                else -> Int.MAX_VALUE
+            }
+            if (score < bestScore) {
+                bestScore = score
+                bestPkg = pkg
+                bestLabel = labelRaw
+                if (score == 0) break
+            }
+        }
+
+        if (bestPkg == null) {
+            result.success(null)
+            return
+        }
+        val launchIntent = packageManager.getLaunchIntentForPackage(bestPkg)
+        if (launchIntent == null) {
+            result.success(null)
+            return
+        }
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(launchIntent)
+        result.success(bestLabel ?: bestPkg)
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in a.indices) {
+            curr[0] = i + 1
+            for (j in b.indices) {
+                val cost = if (a[i] == b[j]) 0 else 1
+                curr[j + 1] = minOf(curr[j] + 1, prev[j + 1] + 1, prev[j] + cost)
+            }
+            for (j in prev.indices) prev[j] = curr[j]
+        }
+        return prev[b.length]
     }
 
     private fun resolveContacts(call: MethodCall, result: MethodChannel.Result) {

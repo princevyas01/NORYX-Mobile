@@ -328,6 +328,12 @@ class _FakeAndroidBridge extends AndroidBridge {
   }
 
   @override
+  Future<String?> launchAppByName(String query) async {
+    launchCalls++;
+    return query.trim().isEmpty ? null : 'Instagram';
+  }
+
+  @override
   Future<List<ContactMatch>> resolveContacts(String query) async {
     resolveCalls++;
     return [

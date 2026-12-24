@@ -25,6 +25,10 @@
         <package android:name="com.google.android.dialer" />
         <package android:name="com.google.android.apps.messaging" />
         <package android:name="com.vibeflow.music_player" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
