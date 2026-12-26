@@ -24,6 +24,29 @@ class TtsSpeakResult {
   final String? error;
 }
 
+/// Curated English-only voices available inside Kokoro v1.0 INT8 (`voices.bin`).
+class KokoroVoiceOption {
+  const KokoroVoiceOption({
+    required this.sid,
+    required this.id,
+    required this.label,
+    required this.shortLabel,
+  });
+
+  final int sid;
+  final String id;
+  final String label;
+  final String shortLabel;
+}
+
+const List<KokoroVoiceOption> kKokoroVoiceOptions = [
+  KokoroVoiceOption(sid: 3, id: 'af_heart', label: 'Heart (US, natural)', shortLabel: 'Heart'),
+  KokoroVoiceOption(sid: 2, id: 'af_bella', label: 'Bella (US, warm)', shortLabel: 'Bella'),
+  KokoroVoiceOption(sid: 9, id: 'af_sarah', label: 'Sarah (US, clear)', shortLabel: 'Sarah'),
+  KokoroVoiceOption(sid: 16, id: 'am_michael', label: 'Michael (US, calm)', shortLabel: 'Michael'),
+  KokoroVoiceOption(sid: 26, id: 'bm_george', label: 'George (UK, crisp)', shortLabel: 'George'),
+];
+
 class _TtsModelDescriptor {
   const _TtsModelDescriptor({
     required this.kind,
@@ -31,6 +54,9 @@ class _TtsModelDescriptor {
     required this.model,
     required this.tokens,
     this.voices = '',
+    this.dataDir = '',
+    this.lexiconPath = '',
+    this.isKokoroV1 = false,
   });
 
   /// 'kokoro' or 'vits'
@@ -39,8 +65,11 @@ class _TtsModelDescriptor {
   final String model;
   final String tokens;
   final String voices;
+  final String dataDir;
+  final String lexiconPath;
+  final bool isKokoroV1;
 
-  String get cacheKey => '$kind|$id|$model|$tokens|$voices';
+  String get cacheKey => '$kind|$id|$model|$tokens|$voices|$dataDir|$lexiconPath';
 }
 
 /// Reusable isolate holding a loaded Kokoro/Piper neural TTS engine with a
@@ -64,6 +93,7 @@ class _WarmTtsWorker {
     required String lexiconPath,
     required String text,
     required double speed,
+    required int sid,
   }) async {
     _idleTimer?.cancel();
     final key = '${desc.cacheKey}|$lexiconPath';
@@ -77,9 +107,9 @@ class _WarmTtsWorker {
     }
     final completer = Completer<({Uint8List pcm16, int sampleRate})>();
     _pendingSynth = completer;
-    cmd.send({'type': 'synth', 'text': text, 'speed': speed});
+    cmd.send({'type': 'synth', 'text': text, 'speed': speed, 'sid': sid});
     try {
-      return await completer.future.timeout(const Duration(seconds: 20));
+      return await completer.future.timeout(const Duration(seconds: 30));
     } finally {
       _pendingSynth = null;
       _idleTimer?.cancel();
@@ -149,6 +179,7 @@ class _WarmTtsWorker {
         'model': desc.model,
         'voices': desc.voices,
         'tokens': desc.tokens,
+        'dataDir': desc.dataDir,
         'lexicon': lexiconPath,
       },
       onError: events.sendPort,
@@ -191,12 +222,14 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
   try {
     await sherpa.initBindingsAsync();
     final kind = args['kind']! as String;
+    final dataDir = (args['dataDir'] as String?) ?? '';
     final modelConfig = kind == 'kokoro'
         ? sherpa.OfflineTtsModelConfig(
             kokoro: sherpa.OfflineTtsKokoroModelConfig(
               model: args['model']! as String,
               voices: args['voices']! as String,
               tokens: args['tokens']! as String,
+              dataDir: dataDir,
               lexicon: args['lexicon']! as String,
             ),
             numThreads: 4,
@@ -206,6 +239,7 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
             vits: sherpa.OfflineTtsVitsModelConfig(
               model: args['model']! as String,
               tokens: args['tokens']! as String,
+              dataDir: dataDir,
               lexicon: args['lexicon']! as String,
             ),
             numThreads: 4,
@@ -218,9 +252,10 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
       if (msg == 'stop') break;
       if (msg is! Map || msg['type'] != 'synth') continue;
       final text = (msg['text'] as String?) ?? '';
-      final speed = (msg['speed'] as num?)?.toDouble() ?? 1.02;
+      final speed = (msg['speed'] as num?)?.toDouble() ?? NoryxTtsService.defaultSpeechSpeed;
+      final sid = (msg['sid'] as num?)?.toInt() ?? 0;
       try {
-        final generated = tts.generate(text: text, sid: 0, speed: speed);
+        final generated = tts.generate(text: text, sid: sid, speed: speed);
         final src = generated.samples;
         final pcm = Uint8List(src.length * 2);
         final bd = ByteData.sublistView(pcm);
@@ -245,10 +280,11 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
   }
 }
 
-/// Real offline TTS service for NORYX Mobile.
+/// Real offline English neural TTS service for NORYX Mobile.
 ///
-/// Primary: warm sherpa-onnx 2.0.4 neural TTS (**Kokoro v0.19** and **Piper/VITS**)
-/// using 4 CPU threads + bundled `assets/tts/lexicon-en-us.txt` + 60s idle unload.
+/// Primary: warm sherpa-onnx 2.0.4 **Kokoro v1.0 INT8** (`af_heart`, sid=3,
+/// speed=1.08, `espeak-ng-data` + pack `lexicon-us-en.txt`) with 4 CPU threads,
+/// sentence-chunked overlapped synthesis/playback, and 60s idle unload.
 ///
 /// Fallback: strictly offline Android `TextToSpeech` (`!isNetworkConnectionRequired`
 /// voices ONLY — never cloud/network voices).
@@ -258,16 +294,44 @@ class NoryxTtsService {
 
   static const String _lexiconAsset = 'assets/tts/lexicon-en-us.txt';
   static const int _lexiconSchemaVersion = 2;
+  static const int defaultKokoroSpeakerId = LocalRuntimePreferences.defaultKokoroSpeakerId;
+  static const double defaultSpeechSpeed = 1.08;
 
   final AndroidBridge _bridge = AndroidBridge();
   final _WarmTtsWorker _worker = _WarmTtsWorker();
   final ValueNotifier<bool> voiceRepliesEnabled = ValueNotifier<bool>(true);
   final ValueNotifier<bool> useOfflineDeviceFallback = ValueNotifier<bool>(true);
+  final ValueNotifier<int> kokoroSpeakerId = ValueNotifier<int>(defaultKokoroSpeakerId);
   final ValueNotifier<String> activeEngineLabel = ValueNotifier<String>('Ready (offline)');
   final ValueNotifier<String?> lastError = ValueNotifier<String?>(null);
   final ValueNotifier<bool> isSpeaking = ValueNotifier<bool>(false);
 
   String? _cachedLexiconPath;
+  bool _voicePrefLoaded = false;
+  int _speakGeneration = 0;
+
+  static KokoroVoiceOption voiceOptionForSid(int sid) =>
+      kKokoroVoiceOptions.where((v) => v.sid == sid).firstOrNull ??
+      kKokoroVoiceOptions.first;
+
+  Future<void> loadVoicePreferences() async {
+    if (_voicePrefLoaded) return;
+    _voicePrefLoaded = true;
+    try {
+      kokoroSpeakerId.value = await LocalRuntimePreferences.instance.readKokoroSpeakerId();
+    } catch (_) {
+      kokoroSpeakerId.value = defaultKokoroSpeakerId;
+    }
+  }
+
+  Future<void> setKokoroVoice(int sid) async {
+    final safe = LocalRuntimePreferences.validKokoroSpeakerIds.contains(sid)
+        ? sid
+        : defaultKokoroSpeakerId;
+    kokoroSpeakerId.value = safe;
+    _voicePrefLoaded = true;
+    await LocalRuntimePreferences.instance.saveKokoroSpeakerId(safe);
+  }
 
   Future<String> _ensureLexiconPath() async {
     if (_cachedLexiconPath != null && await File(_cachedLexiconPath!).exists()) {
@@ -307,15 +371,27 @@ class NoryxTtsService {
       final model = files.where((f) => p.basename(f.path).endsWith('.onnx')).firstOrNull;
       if (model == null || tokens == null) continue;
       final voices = files.where((f) => p.basename(f.path) == 'voices.bin').firstOrNull;
+      final espeakDir = Directory(p.join(dir.path, 'espeak-ng-data'));
+      final dataDir = await espeakDir.exists() ? espeakDir.path : '';
+      // Prefer the pack's own lexicon-us-en.txt so Kokoro v1.0 Misaki phonemes
+      // match tokens.txt (never mix v0.19 `||` lexicon into v1.0).
+      final packLexUs = files.where((f) => p.basename(f.path) == 'lexicon-us-en.txt').firstOrNull;
+      final packLexAlt = files.where((f) => p.basename(f.path) == 'lexicon.txt').firstOrNull;
+      final lexiconPath = packLexUs?.path ?? packLexAlt?.path ?? '';
       final id = p.basename(dir.path);
       if (voices != null || id.toLowerCase().contains('kokoro')) {
         if (voices != null) {
+          final voicesBytes = await voices.length();
+          final isV1 = id.toLowerCase().contains('kokoro-v1') || voicesBytes >= 20000000;
           return _TtsModelDescriptor(
             kind: 'kokoro',
             id: id,
             model: model.path,
             tokens: tokens.path,
             voices: voices.path,
+            dataDir: dataDir,
+            lexiconPath: lexiconPath,
+            isKokoroV1: isV1,
           );
         }
         continue;
@@ -325,6 +401,8 @@ class NoryxTtsService {
         id: id,
         model: model.path,
         tokens: tokens.path,
+        dataDir: dataDir,
+        lexiconPath: lexiconPath,
       );
     }
     return null;
@@ -340,17 +418,72 @@ class NoryxTtsService {
         // Strip numeric diagnostic tags like (0.24) or (0.46s < 0.55s)
         .replaceAll(RegExp(r'\s*\(\s*\d+(?:\.\d+)?s?(?:\s*[<>=]+\s*\d+(?:\.\d+)?s?)?\s*\)'), '')
         .replaceAll(RegExp(r'[*_`#>\[\]]+'), ' ')
+        .replaceAll('—', ', ')
+        .replaceAll('–', ', ')
+        .replaceAll('…', '. ')
+        .replaceAll(RegExp(r'\.{3,}'), '. ')
         .replaceAll('·', ', ')
         .replaceAll('→', ' to ')
         .replaceAll('%', ' percent ')
         .replaceAll('"', '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    if (text.length > 320) {
-      final cut = text.lastIndexOf('.', 300);
-      text = cut > 80 ? text.substring(0, cut + 1) : '${text.substring(0, 300)}.';
+    if (text.length > 420) {
+      final cut = text.lastIndexOf('.', 400);
+      text = cut > 80 ? text.substring(0, cut + 1) : '${text.substring(0, 400)}.';
     }
     return text;
+  }
+
+  /// Splits speech text into natural sentence chunks so sentence 1 starts
+  /// playing while sentence 2 synthesizes in parallel in the warm TTS isolate.
+  @visibleForTesting
+  static List<String> splitIntoSpeechChunks(
+    String cleaned, {
+    int maxChunkChars = 150,
+    int minChunkChars = 28,
+  }) {
+    final text = cleaned.trim();
+    if (text.isEmpty) return const [];
+    final rawSentences = text
+        .split(RegExp(r'(?<=[.!?])\s+'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (rawSentences.isEmpty) return [text];
+
+    // Soft-split overly long sentences on commas/semicolons so first chunk stays fast.
+    final pieces = <String>[];
+    for (final s in rawSentences) {
+      if (s.length <= maxChunkChars) {
+        pieces.add(s);
+        continue;
+      }
+      var remaining = s;
+      while (remaining.length > maxChunkChars) {
+        final searchWindow = remaining.substring(0, maxChunkChars);
+        var splitAt = searchWindow.lastIndexOf('; ');
+        if (splitAt < minChunkChars) splitAt = searchWindow.lastIndexOf(', ');
+        if (splitAt < minChunkChars) splitAt = searchWindow.lastIndexOf(' ');
+        if (splitAt <= 0) break;
+        pieces.add(remaining.substring(0, splitAt + 1).trim());
+        remaining = remaining.substring(splitAt + 1).trim();
+      }
+      if (remaining.isNotEmpty) pieces.add(remaining);
+    }
+
+    // Merge tiny adjacent fragments so prosody never sounds choppy.
+    final merged = <String>[];
+    for (final piece in pieces) {
+      if (merged.isNotEmpty &&
+          (merged.last.length < minChunkChars || piece.length < 18) &&
+          merged.last.length + 1 + piece.length <= maxChunkChars) {
+        merged[merged.length - 1] = '${merged.last} $piece';
+      } else {
+        merged.add(piece);
+      }
+    }
+    return merged;
   }
 
   static bool _containsDevanagari(String text) =>
@@ -358,42 +491,94 @@ class NoryxTtsService {
 
   Future<void> releaseIdleModels() => _worker.unload();
 
-  Future<TtsSpeakResult> speak(String rawText, {double speed = 1.02}) async {
+  Future<TtsSpeakResult> speak(String rawText, {double? speed}) async {
     final text = prepareForSpeech(rawText);
     if (text.isEmpty) {
       return const TtsSpeakResult(spoken: false, engineLabel: 'Empty');
     }
+    final useSpeed = speed ?? defaultSpeechSpeed;
+    final gen = ++_speakGeneration;
     isSpeaking.value = true;
     lastError.value = null;
     try {
+      await loadVoicePreferences();
       final hasDevanagari = _containsDevanagari(text);
       String? neuralError;
 
-      // 1. Try warm sherpa-onnx neural TTS (Kokoro or Piper) with lexicon-en-us.txt
+      // 1. Try warm sherpa-onnx neural TTS (Kokoro v1.0 English-only primary)
       if (!hasDevanagari) {
         final desc = await _findTtsModel();
         if (desc != null) {
           try {
-            final lexiconPath = await _ensureLexiconPath();
-            final audio = await _worker.synthesize(
+            final lexiconPath = desc.lexiconPath.isNotEmpty
+                ? desc.lexiconPath
+                : await _ensureLexiconPath();
+            final sid = desc.isKokoroV1 ? kokoroSpeakerId.value : 0;
+            final label = desc.kind == 'kokoro'
+                ? (desc.isKokoroV1
+                    ? 'Kokoro v1.0 (${voiceOptionForSid(sid).shortLabel})'
+                    : 'Kokoro Neural')
+                : 'Piper Neural';
+            final chunks = splitIntoSpeechChunks(text);
+            if (chunks.isEmpty) {
+              return const TtsSpeakResult(spoken: false, engineLabel: 'Empty');
+            }
+
+            // Start chunk 0 synthesis immediately; overlap chunk i+1 synth with chunk i playback.
+            var currentAudio = await _worker.synthesize(
               desc: desc,
               lexiconPath: lexiconPath,
-              text: text,
-              speed: speed,
+              text: chunks.first,
+              speed: useSpeed,
+              sid: sid,
             );
-            if (audio.pcm16.isNotEmpty && audio.sampleRate > 0) {
-              final label = desc.kind == 'kokoro' ? 'Kokoro Neural' : 'Piper Neural';
+            var playedAny = false;
+            for (var i = 0; i < chunks.length; i++) {
+              if (gen != _speakGeneration) {
+                return TtsSpeakResult(spoken: playedAny, engineLabel: label);
+              }
+              if (currentAudio.pcm16.isEmpty || currentAudio.sampleRate <= 0) {
+                if (!playedAny) {
+                  neuralError = 'Neural TTS (${desc.id}) returned empty audio.';
+                }
+                break;
+              }
               activeEngineLabel.value = label;
+              Future<({Uint8List pcm16, int sampleRate})>? nextFuture;
+              if (i + 1 < chunks.length) {
+                nextFuture = _worker
+                    .synthesize(
+                      desc: desc,
+                      lexiconPath: lexiconPath,
+                      text: chunks[i + 1],
+                      speed: useSpeed,
+                      sid: sid,
+                    )
+                    .catchError((_) => (pcm16: Uint8List(0), sampleRate: 0));
+              }
               await _bridge
-                  .playPcm16(pcm16: audio.pcm16, sampleRate: audio.sampleRate)
+                  .playPcm16(pcm16: currentAudio.pcm16, sampleRate: currentAudio.sampleRate)
                   .timeout(const Duration(seconds: 28));
+              playedAny = true;
+              if (gen != _speakGeneration) {
+                return TtsSpeakResult(spoken: true, engineLabel: label);
+              }
+              if (nextFuture != null) {
+                currentAudio = await nextFuture;
+              }
+            }
+            if (playedAny) {
               return TtsSpeakResult(spoken: true, engineLabel: label);
             }
-            neuralError = 'Neural TTS (${desc.id}) returned empty audio.';
+            neuralError ??= 'Neural TTS (${desc.id}) returned empty audio.';
           } catch (e) {
             neuralError = 'Neural TTS (${desc.id}) failed: $e';
           }
         }
+      }
+
+      if (gen != _speakGeneration) {
+        return const TtsSpeakResult(spoken: false, engineLabel: 'Cancelled');
       }
 
       // 2. Strictly offline Android TextToSpeech fallback (!isNetworkConnectionRequired ONLY)
@@ -402,8 +587,8 @@ class NoryxTtsService {
           final ok = await _bridge
               .speakOfflineSystemTts(
                 text: text,
-                langTag: hasDevanagari ? 'hi-IN' : 'en-IN',
-                speed: speed,
+                langTag: hasDevanagari ? 'hi-IN' : 'en-US',
+                speed: useSpeed,
               )
               .timeout(const Duration(seconds: 15), onTimeout: () => false);
           if (ok) {
@@ -417,16 +602,19 @@ class NoryxTtsService {
         }
       }
 
-      final msg = neuralError ?? 'No offline TTS voice available. Download Kokoro or Piper in Model Manager.';
+      final msg = neuralError ?? 'No offline TTS voice available. Restore Kokoro v1.0 in Model Manager.';
       lastError.value = msg;
       activeEngineLabel.value = 'Voice unavailable';
       return TtsSpeakResult(spoken: false, engineLabel: 'Unavailable', error: msg);
     } finally {
-      isSpeaking.value = false;
+      if (gen == _speakGeneration) {
+        isSpeaking.value = false;
+      }
     }
   }
 
   Future<void> stop() async {
+    _speakGeneration++;
     isSpeaking.value = false;
     try { await _bridge.stopPcm(); } catch (_) {}
     try { await _bridge.stopOfflineSystemTts(); } catch (_) {}
