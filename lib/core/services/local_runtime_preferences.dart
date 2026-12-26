@@ -91,6 +91,7 @@ class LocalRuntimePreferences {
   static const _selectedModelKey = 'local_runtime_selected_model_path';
   static const _kokoroSpeakerIdKey = 'local_runtime_kokoro_speaker_id';
   static const _handsFreeQuickCallKey = 'local_runtime_hands_free_quick_call';
+  static const _fastDeviceTtsKey = 'local_runtime_fast_device_tts';
   static const Set<int> validKokoroSpeakerIds = {2, 3, 9, 16, 26};
   static const int defaultKokoroSpeakerId = 3; // af_heart
 
@@ -103,6 +104,7 @@ class LocalRuntimePreferences {
   final Map<ModelRole, String?> _cachedRoleModels = {};
   int? _cachedKokoroSpeakerId;
   bool? _cachedHandsFreeQuickCall;
+  bool? _cachedFastDeviceTts;
 
   /// Last non-fatal storage recovery warning (shown transparently in Model Manager).
   String? lastStorageWarning;
@@ -114,6 +116,7 @@ class LocalRuntimePreferences {
     _cachedRoleModels.clear();
     _cachedKokoroSpeakerId = null;
     _cachedHandsFreeQuickCall = null;
+    _cachedFastDeviceTts = null;
   }
 
   Future<String?> _safeRead(String key) async {
@@ -277,6 +280,23 @@ class LocalRuntimePreferences {
   Future<void> saveHandsFreeQuickCall(bool enabled) async {
     await _safeWrite(_handsFreeQuickCallKey, enabled ? 'true' : 'false');
     _cachedHandsFreeQuickCall = enabled;
+  }
+
+  /// Whether NORYX prefers strictly offline Android TextToSpeech (~0.2s reply)
+  /// ahead of slower CPU-bound Kokoro v1.0 synthesis. Defaults to true.
+  Future<bool> readFastDeviceTts({bool forceRefresh = false}) async {
+    if (!forceRefresh && _cachedFastDeviceTts != null) {
+      return _cachedFastDeviceTts!;
+    }
+    final raw = (await _safeRead(_fastDeviceTtsKey))?.trim().toLowerCase();
+    final enabled = raw == null || raw.isEmpty ? true : raw == 'true';
+    _cachedFastDeviceTts = enabled;
+    return enabled;
+  }
+
+  Future<void> saveFastDeviceTts(bool enabled) async {
+    await _safeWrite(_fastDeviceTtsKey, enabled ? 'true' : 'false');
+    _cachedFastDeviceTts = enabled;
   }
 
   /// Drops cached values so tests or manual refreshes re-read from storage.
