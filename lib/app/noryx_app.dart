@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../core/navigation/noryx_route_observer.dart';
 import '../core/services/android_bridge.dart';
 import '../core/services/local_llm_service.dart';
+import '../core/services/model_store.dart';
 import '../core/services/noryx_voice_assistant_service.dart';
 import '../core/services/runtime_journal.dart';
 import '../core/storage/noryx_database.dart';
@@ -60,6 +61,10 @@ class _NoryxAppState extends State<NoryxApp> {
       _startupError = error.toString();
     }
     if (mounted) setState(() => _initializing = false);
+    if (_startupError == null) {
+      // Non-blocking first-launch copy & manifest registration of APK-bundled offline models.
+      unawaited(BundledModelBootstrapper.ensureInstalledInBackground());
+    }
   }
 
   @override
@@ -194,12 +199,53 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
         bottom: false,
         child: Padding(
           padding: const EdgeInsets.only(bottom: 78),
-          child: IndexedStack(
-            index: _index,
-            children: List<Widget>.generate(
-              _pages.length,
-              (i) => TickerMode(enabled: i == _index, child: _pages[i]),
-            ),
+          child: Column(
+            children: [
+              ValueListenableBuilder<BundledModelSetupState>(
+                valueListenable: BundledModelBootstrapper.state,
+                builder: (_, setup, _) {
+                  if (!setup.installing) return const SizedBox.shrink();
+                  final pct = setup.progressFraction != null
+                      ? ' ${(setup.progressFraction! * 100).toStringAsFixed(0)}%'
+                      : '';
+                  return Container(
+                    width: double.infinity,
+                    color: NoryxTheme.solarSoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Setting up offline models$pct${setup.currentModel.isNotEmpty ? " · ${setup.currentModel}" : ""}…',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: NoryxTheme.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        LinearProgressIndicator(
+                          value: setup.progressFraction,
+                          minHeight: 2,
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+              Expanded(
+                child: IndexedStack(
+                  index: _index,
+                  children: List<Widget>.generate(
+                    _pages.length,
+                    (i) => TickerMode(enabled: i == _index, child: _pages[i]),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
