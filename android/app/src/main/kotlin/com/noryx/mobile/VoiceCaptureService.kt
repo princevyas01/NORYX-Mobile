@@ -18,12 +18,19 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * Explicitly started, user-visible microphone foreground service.
@@ -35,12 +42,44 @@ class VoiceCaptureService : Service() {
         const val ACTION_START = "com.noryx.mobile.voice.START"
         const val ACTION_STOP = "com.noryx.mobile.voice.STOP"
         const val EXTRA_CAPTURE_ID = "com.noryx.mobile.voice.CAPTURE_ID"
+        private const val DIAG_TAG = "NORYX-VOICE"
+        private const val DIAG_SUMMARY_INTERVAL_MS = 2_000L
+        private const val AUDIO_SOURCE_NAME = "VOICE_RECOGNITION"
         private const val CHANNEL_ID = "noryx_voice_capture"
         private const val NOTIFICATION_ID = 6301
         private const val SAMPLE_RATE = 16_000
         private const val SAMPLES_PER_FRAME = 1_600 // 100 ms
         private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 8L * 60L * 1000L
+
+        private val diagFramesRead = AtomicLong(0L)
+        private val diagRmsBits = AtomicLong(0L)
+        private val diagPeakBits = AtomicLong(0L)
+        private val diagZeroFrames = AtomicLong(0L)
+        private val diagAudioSource = AtomicReference(AUDIO_SOURCE_NAME)
+        private val diagIsClientSilenced = AtomicReference<Boolean?>(null)
+        @Volatile var lastActivityResumed: Boolean = false
+
+        fun getDiagCounters(activityResumed: Boolean = lastActivityResumed): Map<String, Any?> = mapOf(
+            "framesRead" to diagFramesRead.get(),
+            "rms" to java.lang.Double.longBitsToDouble(diagRmsBits.get()),
+            "peak" to java.lang.Double.longBitsToDouble(diagPeakBits.get()),
+            "zeroFrames" to diagZeroFrames.get(),
+            "audioSource" to diagAudioSource.get(),
+            "isClientSilenced" to diagIsClientSilenced.get(),
+            "overflowCount" to VoiceAudioStream.getOverflowCount(),
+            "droppedNoSink" to VoiceAudioStream.getDroppedNoSink(),
+            "activityResumed" to activityResumed,
+        )
+
+        private fun resetSessionDiagCounters() {
+            diagFramesRead.set(0L)
+            diagRmsBits.set(0L)
+            diagPeakBits.set(0L)
+            diagZeroFrames.set(0L)
+            diagAudioSource.set(AUDIO_SOURCE_NAME)
+            diagIsClientSilenced.set(null)
+        }
 
         // Process-wide reservation survives Android Service instance teardown.
         // A reader blocked in an OEM AudioRecord driver must prevent a newly
@@ -86,6 +125,7 @@ class VoiceCaptureService : Service() {
                 }
             }
             if (shouldEmit) {
+                Log.i(DIAG_TAG, "status=stopped captureIdPresent=${captureId.isNotEmpty()}")
                 VoiceAudioStream.emit(mapOf(
                     "type" to "status",
                     "status" to "stopped",
@@ -307,6 +347,9 @@ class VoiceCaptureService : Service() {
     @Volatile private var stopServiceAfterReaderExitRequested = false
 
     private fun emitCaptureEvent(event: Map<String, Any>, eventCaptureId: String? = captureId) {
+        if (event["type"] == "error") {
+            Log.i(DIAG_TAG, "error code=${event["code"] ?: "UNKNOWN"}")
+        }
         val tagged = HashMap(event)
         eventCaptureId?.let { tagged["captureId"] = it }
         VoiceAudioStream.emit(tagged)
@@ -624,9 +667,21 @@ class VoiceCaptureService : Service() {
                 )
             }
 
+            resetSessionDiagCounters()
             emitCaptureEvent(mapOf("type" to "status", "status" to "capturing", "sampleRate" to SAMPLE_RATE))
+            val bufferBytes = max(minimum, SAMPLES_PER_FRAME * 4)
+            Log.i(
+                DIAG_TAG,
+                "status=capturing sampleRate=$SAMPLE_RATE audioSource=$AUDIO_SOURCE_NAME minBuf=$minimum bufBytes=$bufferBytes activityResumed=$lastActivityResumed"
+            )
             val shorts = ShortArray(SAMPLES_PER_FRAME)
             val bytes = ByteBuffer.allocate(SAMPLES_PER_FRAME * 2).order(ByteOrder.LITTLE_ENDIAN)
+            var lastSummaryMs = SystemClock.elapsedRealtime()
+            var windowSumSq = 0.0
+            var windowSamples = 0L
+            var windowPeak = 0.0
+            var windowZeroFrames = 0L
+            var haveFirstReading = false
             while (running) {
                 val count = try {
                     created.read(shorts, 0, shorts.size, AudioRecord.READ_BLOCKING)
@@ -649,7 +704,53 @@ class VoiceCaptureService : Service() {
                 }
                 if (count == 0) continue
                 bytes.clear()
-                for (index in 0 until count) bytes.putShort(shorts[index])
+                var frameSumSq = 0.0
+                var frameMaxAbs = 0
+                for (index in 0 until count) {
+                    val sample = shorts[index]
+                    bytes.putShort(sample)
+                    val sInt = sample.toInt()
+                    val sAbs = abs(sInt)
+                    if (sAbs > frameMaxAbs) frameMaxAbs = sAbs
+                    val norm = sInt / 32768.0
+                    frameSumSq += norm * norm
+                }
+                val framePeak = frameMaxAbs / 32768.0
+                diagFramesRead.incrementAndGet()
+                if (frameMaxAbs == 0) {
+                    diagZeroFrames.incrementAndGet()
+                    windowZeroFrames++
+                }
+                windowSumSq += frameSumSq
+                windowSamples += count
+                if (framePeak > windowPeak) windowPeak = framePeak
+                if (!haveFirstReading) {
+                    haveFirstReading = true
+                    val firstRms = sqrt(frameSumSq / count)
+                    diagRmsBits.set(java.lang.Double.doubleToRawLongBits(firstRms))
+                    diagPeakBits.set(java.lang.Double.doubleToRawLongBits(framePeak))
+                }
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastSummaryMs >= DIAG_SUMMARY_INTERVAL_MS) {
+                    val windowRms = if (windowSamples > 0L) sqrt(windowSumSq / windowSamples) else 0.0
+                    val silenced = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching { created.activeRecordingConfiguration?.isClientSilenced }.getOrNull()
+                    } else {
+                        null
+                    }
+                    diagRmsBits.set(java.lang.Double.doubleToRawLongBits(windowRms))
+                    diagPeakBits.set(java.lang.Double.doubleToRawLongBits(windowPeak))
+                    diagIsClientSilenced.set(silenced)
+                    Log.i(
+                        DIAG_TAG,
+                        "mic2s framesRead=${diagFramesRead.get()} rms=${String.format(Locale.US, "%.5f", windowRms)} peak=${String.format(Locale.US, "%.5f", windowPeak)} zeroFrames=${diagZeroFrames.get()} winZero=$windowZeroFrames audioSource=$AUDIO_SOURCE_NAME isClientSilenced=$silenced overflowCount=${VoiceAudioStream.getOverflowCount()} droppedNoSink=${VoiceAudioStream.getDroppedNoSink()} activityResumed=$lastActivityResumed"
+                    )
+                    lastSummaryMs = nowMs
+                    windowSumSq = 0.0
+                    windowSamples = 0L
+                    windowPeak = 0.0
+                    windowZeroFrames = 0L
+                }
                 val payload = ByteArray(bytes.position())
                 bytes.flip()
                 bytes.get(payload)
