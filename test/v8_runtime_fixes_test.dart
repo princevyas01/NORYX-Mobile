@@ -281,4 +281,38 @@ void main() {
     await prefs.saveChimeOnlyReplies(false);
     expect(await prefs.readChimeOnlyReplies(forceRefresh: true), isFalse);
   });
+
+  test('Whisper Stage-2 Jarvis wake verifier matches accent variants and extracts command', () {
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('Hey Jarvis, open WhatsApp.'), isTrue);
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('Hey Jervis check battery'), isTrue);
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('Jarvis.'), isTrue);
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('Okay jarvis close yourself'), isTrue);
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('Are you a fool'), isFalse);
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('Open WhatsApp right now'), isFalse);
+    expect(NoryxVoiceAssistantService.hasJarvisWakePhrase('I love JavaScript'), isFalse);
+    expect(
+      NoryxVoiceAssistantService.stripWakePrefixForCommand('Hey Jarvis, open WhatsApp.'),
+      equals('open WhatsApp'),
+    );
+    expect(NoryxVoiceAssistantService.stripWakePrefixForCommand('Hey Jarvis.'), equals(''));
+    expect(
+      NoryxVoiceAssistantService.stripWakePrefixForCommand('Jarvis, close yourself.'),
+      equals('close yourself'),
+    );
+  });
+
+  test('compactVoicedFrames strips silent mid-utterance gaps for cleaner speaker embeddings', () {
+    expect(OwnerVoiceService.defaultThreshold, closeTo(0.30, 1e-6));
+    // 10 frames speech, 20 frames silence, 10 frames speech (320 samples/frame)
+    final buf = Float32List(40 * 320);
+    for (var i = 0; i < 10 * 320; i++) {
+      buf[i] = 0.08;
+    }
+    for (var i = 30 * 320; i < 40 * 320; i++) {
+      buf[i] = 0.08;
+    }
+    final compact = OwnerVoiceService.compactVoicedFrames(buf);
+    expect(compact.length, equals(20 * 320));
+    expect(OwnerVoiceService.compactVoicedFrames(Float32List(3200)), isEmpty);
+  });
 }
