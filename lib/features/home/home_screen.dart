@@ -19,15 +19,44 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   DeviceSnapshot? _device;
   String? _error;
   bool _loading = true;
+  bool _canFullScreen = true;
+  bool _ignoringBattery = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
+    _checkBackgroundReadiness();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkBackgroundReadiness();
+    }
+  }
+
+  Future<void> _checkBackgroundReadiness() async {
+    try {
+      final r = await AndroidBridge().getBackgroundReadiness();
+      if (mounted) {
+        setState(() {
+          _canFullScreen = r.canUseFullScreenIntent;
+          _ignoringBattery = r.ignoringBatteryOptimizations;
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _load() async {
@@ -83,7 +112,12 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _speakNowInline() async {
-    await NoryxVoiceAssistantService.instance.captureAndRunChatVoiceTurn();
+    final res = await NoryxVoiceAssistantService.instance.captureAndRunChatVoiceTurn();
+    if (mounted && res.transcript.isEmpty && res.reply == 'Already processing a voice turn.') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Still finishing the previous voice turn…')),
+      );
+    }
   }
 
   @override
@@ -231,15 +265,18 @@ class _HomeScreenState extends State<HomeScreen> {
                       label: Text(armed ? 'Stop Hey NORYX' : 'Arm Hey NORYX'),
                     ),
                   ),
-                  FilledButton.tonalIcon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.white12,
-                      foregroundColor: NoryxTheme.solarGold,
-                      side: const BorderSide(color: Colors.white24),
+                  ValueListenableBuilder<bool>(
+                    valueListenable: voice.isCapturingPtt,
+                    builder: (_, capturing, _) => FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: capturing ? NoryxTheme.solarSoft : Colors.white12,
+                        foregroundColor: capturing ? NoryxTheme.ink : NoryxTheme.solarGold,
+                        side: const BorderSide(color: Colors.white24),
+                      ),
+                      onPressed: capturing ? null : _speakNowInline,
+                      icon: Icon(capturing ? Icons.hearing : Icons.record_voice_over, size: 18),
+                      label: Text(capturing ? 'Listening…' : 'Speak now'),
                     ),
-                    onPressed: _speakNowInline,
-                    icon: const Icon(Icons.record_voice_over, size: 18),
-                    label: const Text('Speak now'),
                   ),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
@@ -257,7 +294,50 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
+        if (!_canFullScreen || !_ignoringBattery)
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: NoryxTheme.solarSoft,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: NoryxTheme.solarGold.withValues(alpha: 0.6)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Background & lock-screen setup needed',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: NoryxTheme.ink),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Android / ColorOS is currently blocking lock-screen alerts or freezing NORYX in the background.',
+                  style: TextStyle(fontSize: 11, color: NoryxTheme.inkSecondary, height: 1.3),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (!_canFullScreen)
+                      FilledButton.tonalIcon(
+                        onPressed: () => AndroidBridge().openFullScreenIntentSettings(),
+                        icon: const Icon(Icons.fullscreen, size: 16),
+                        label: const Text('Allow Full-Screen Alerts', style: TextStyle(fontSize: 11)),
+                      ),
+                    if (!_ignoringBattery)
+                      FilledButton.tonalIcon(
+                        onPressed: () => AndroidBridge().openBatterySettings(),
+                        icon: const Icon(Icons.battery_saver, size: 16),
+                        label: const Text('Allow Background Activity', style: TextStyle(fontSize: 11)),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -291,43 +371,6 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
               icon: const Icon(Icons.download_outlined, size: 17),
               label: const Text('Models'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 6,
-          runSpacing: 2,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            const Text(
-              'For lock-screen wake, enable:',
-              style: TextStyle(fontSize: 11, color: NoryxTheme.muted),
-            ),
-            InkWell(
-              onTap: () => AndroidBridge().openFullScreenIntentSettings(),
-              child: const Text(
-                'Full-Screen Alerts',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: NoryxTheme.cyan,
-                  fontWeight: FontWeight.w700,
-                  decoration: TextDecoration.underline,
-                ),
-              ),
-            ),
-            const Text('·', style: TextStyle(fontSize: 11, color: NoryxTheme.muted)),
-            InkWell(
-              onTap: () => AndroidBridge().openBatterySettings(),
-              child: const Text(
-                'Unrestricted Battery',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: NoryxTheme.cyan,
-                  fontWeight: FontWeight.w700,
-                  decoration: TextDecoration.underline,
-                ),
-              ),
             ),
           ],
         ),
