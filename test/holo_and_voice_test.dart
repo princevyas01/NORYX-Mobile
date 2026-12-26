@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:noryx_mobile/core/models/kws_model_pack.dart';
 import 'package:noryx_mobile/core/models/noryx_state.dart';
@@ -166,12 +168,37 @@ void main() {
       expect(await prefs.readKokoroSpeakerId(forceRefresh: true), equals(3));
     });
 
-    test('bundled KWS keywords.txt ships all 33 cold/blocked-nose and Indian-English Hey NORYX variants', () {
-      final file = File('android/app/src/main/assets/bundled_models/models/kws/active/keywords.txt');
-      if (!file.existsSync()) return;
+    test('bundled KWS keywords.txt ships all 33 Hey NORYX variants and passes KwsModelPack.inspect', () async {
+      final dir = Directory('android/app/src/main/assets/bundled_models/models/kws/active');
+      if (!dir.existsSync()) return;
+      final file = File('${dir.path}/keywords.txt');
       final lines = file.readAsLinesSync().where((l) => l.trim().isNotEmpty).toList();
       expect(lines.length, equals(33));
+      expect(lines.length, lessThanOrEqualTo(KwsModelPack.maxKeywordLines));
       expect(lines.every((l) => l.endsWith('@HEY_NORYX')), isTrue);
+
+      final tmp = await Directory.systemTemp.createTemp('noryx_kws_inspect_');
+      try {
+        final entries = <Map<String, Object?>>[];
+        for (final entity in dir.listSync(followLinks: false).whereType<File>()) {
+          final name = entity.uri.pathSegments.last;
+          final copied = await entity.copy('${tmp.path}/$name');
+          final bytes = await copied.readAsBytes();
+          entries.add({
+            'name': name,
+            'bytes': bytes.length,
+            'sha256': sha256.convert(bytes).toString(),
+          });
+        }
+        await File('${tmp.path}/manifest.json').writeAsString(jsonEncode({
+          'role': 'kws',
+          'files': entries,
+        }));
+        final pack = await KwsModelPack.inspect(tmp);
+        expect(pack.fileHashes.length, equals(5));
+      } finally {
+        await tmp.delete(recursive: true);
+      }
     });
   });
 }
