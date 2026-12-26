@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.app.SearchManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -21,11 +22,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
 import android.view.WindowManager
 import java.util.Locale
 import java.util.UUID
@@ -115,6 +118,8 @@ class MainActivity : FlutterFragmentActivity() {
                 when (call.method) {
                     "getDeviceInfo" -> result.success(getDeviceInfo())
                     "sha256File" -> sha256File(call, result)
+                    "getBundledModelsStatus" -> result.success(BundledModelInstaller.get(this).getStatus())
+                    "installBundledModels" -> result.success(BundledModelInstaller.get(this).startInstallIfNeeded(filesDir))
                     "startVoiceCapture" -> startVoiceCapture(call, result)
                     "stopVoiceCapture" -> stopVoiceCapture(call, result)
                     "playPcm" -> playPcm(call, result)
@@ -180,6 +185,13 @@ class MainActivity : FlutterFragmentActivity() {
                         if (text == null) result.error("ACCESSIBILITY_DISABLED", "Enable NORYX Accessibility in Android Settings.", null)
                         else result.success(text)
                     }
+                    "getScreenTree" -> {
+                        val tree = NoryxAccessibilityService.instance?.getScreenTree()
+                        if (tree == null) result.error("ACCESSIBILITY_DISABLED", "Enable NORYX Accessibility in Android Settings.", null)
+                        else result.success(tree)
+                    }
+                    "performUiAction" -> performUiAction(call, result)
+                    "deviceControl" -> deviceControl(call, result)
                     "performAccessibilityAction" -> performAccessibilityAction(call, result)
                     "scheduleReminder" -> scheduleReminder(call, result)
                     "cancelReminder" -> cancelReminder(call, result)
@@ -327,7 +339,7 @@ class MainActivity : FlutterFragmentActivity() {
         for (info in activities) {
             val pkg = info.activityInfo.packageName
             if (pkg == packageName) continue
-            val labelRaw = info.loadLabel(packageManager)?.toString()?.trim().orEmpty()
+            val labelRaw = (info.loadLabel(packageManager) as CharSequence?)?.toString()?.trim().orEmpty()
             val label = labelRaw.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
             val compactLabel = label.replace(" ", "")
             if (label.isEmpty()) continue
@@ -499,6 +511,96 @@ class MainActivity : FlutterFragmentActivity() {
         val action = call.argument<String>("action") ?: ""
         val target = call.argument<String>("targetText")
         result.success(service.performNoryxAction(action, target))
+    }
+
+    private fun performUiAction(call: MethodCall, result: MethodChannel.Result) {
+        val service = NoryxAccessibilityService.instance
+        if (service == null) {
+            result.error("ACCESSIBILITY_DISABLED", "Enable NORYX Accessibility in Android Settings.", null)
+            return
+        }
+        val action = call.argument<String>("action")?.trim().orEmpty()
+        val nodeId = call.argument<Number>("nodeId")?.toInt()
+        val text = call.argument<String>("text")
+        val direction = call.argument<String>("direction")
+        when (val outcome = service.performUiAction(action, nodeId, text, direction)) {
+            is NoryxAccessibilityService.UiActionOutcome.Ok -> result.success(outcome.message)
+            is NoryxAccessibilityService.UiActionOutcome.Error -> result.error(outcome.code, outcome.message, null)
+        }
+    }
+
+    private fun deviceControl(call: MethodCall, result: MethodChannel.Result) {
+        val control = call.argument<String>("control")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        when (control) {
+            "volume_up" -> {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_RAISE,
+                    AudioManager.FLAG_SHOW_UI,
+                )
+                result.success("Volume increased.")
+            }
+            "volume_down" -> {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_LOWER,
+                    AudioManager.FLAG_SHOW_UI,
+                )
+                result.success("Volume decreased.")
+            }
+            "mute" -> {
+                audioManager.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_MUTE,
+                    AudioManager.FLAG_SHOW_UI,
+                )
+                result.success("Media audio muted.")
+            }
+            "media_pause" -> {
+                dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PAUSE)
+                result.success("Paused media playback.")
+            }
+            "media_resume" -> {
+                dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PLAY)
+                result.success("Resumed media playback.")
+            }
+            "media_next" -> {
+                dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_NEXT)
+                result.success("Skipped to the next track.")
+            }
+            "media_prev" -> {
+                dispatchMediaKey(audioManager, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                result.success("Went back to the previous track.")
+            }
+            "brightness_up", "brightness_down" -> {
+                if (Settings.System.canWrite(this)) {
+                    val current = runCatching {
+                        Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+                    }.getOrDefault(128)
+                    val delta = if (control == "brightness_up") 40 else -40
+                    val updated = (current + delta).coerceIn(15, 255)
+                    val wrote = runCatching {
+                        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, updated)
+                    }.getOrDefault(false)
+                    if (wrote) {
+                        result.success(
+                            if (control == "brightness_up") "Brightness increased." else "Brightness decreased."
+                        )
+                        return
+                    }
+                }
+                startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                result.success("Opened Display settings so you can adjust brightness safely.")
+            }
+            else -> result.error("INVALID_CONTROL", "Unsupported device control: $control", null)
+        }
+    }
+
+    private fun dispatchMediaKey(audioManager: AudioManager, keyCode: Int) {
+        val eventTime = SystemClock.uptimeMillis()
+        audioManager.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0))
+        audioManager.dispatchMediaKeyEvent(KeyEvent(eventTime, eventTime, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
     private fun scheduleReminder(call: MethodCall, result: MethodChannel.Result) {
