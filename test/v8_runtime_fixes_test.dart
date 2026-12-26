@@ -249,4 +249,11 @@ void main() {
     final trimmed = NoryxVoiceAssistantService.trimCommandAudioForTest(raw);
     expect(trimmed.length, greaterThanOrEqualTo(3200 + 4000 * 2));
   });
+
+  test('normalizes Hey Jarvis and Jarvis one-breath commands cleanly', () {
+    expect(ActionRouter.normalizeSpokenCommand('Hey Jarvis, open WhatsApp.'), equals('open WhatsApp'));
+    expect(ActionRouter.normalizeSpokenCommand('Jarvis, check battery.'), equals('check battery'));
+    expect(ActionRouter.normalizeSpokenCommand('Okay Jarvis play music'), equals('play music'));
+    expect(ActionRouter.normalizeSpokenCommand('Hey Noryx, open YouTube.'), equals('open YouTube'));
+  });
 }
