@@ -168,17 +168,22 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final inBg = state != AppLifecycleState.resumed;
-    NoryxVoiceAssistantService.instance.appInBackground = inBg;
+    final voice = NoryxVoiceAssistantService.instance;
+    voice.appInBackground = inBg;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      // NORYX does not keep heavy LLM/ASR/TTS/Speaker isolates in RAM in the
-      // background (only the ~15 MB KWS worker stays alive when armed) so
-      // ColorOS o-kill(40) cannot terminate the armed microphone service.
-      if (LocalLlmService.instance.hasActiveWork) {
-        unawaited(LocalLlmService.instance.unload());
+      // Drop image caches to trim RSS under ColorOS Athena o-kill(40).
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      // Never kill ASR/LLM/TTS isolates mid-turn; the turn's finally block
+      // sequentially sheds every heavy model immediately after replying.
+      if (!voice.isBusyWithTurn) {
+        if (LocalLlmService.instance.hasActiveWork) {
+          unawaited(LocalLlmService.instance.unload());
+        }
+        unawaited(voice.releaseIdleModels());
       }
-      unawaited(NoryxVoiceAssistantService.instance.releaseIdleModels());
     }
   }
   final _pages = const [
