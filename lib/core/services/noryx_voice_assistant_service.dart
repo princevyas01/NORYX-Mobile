@@ -499,10 +499,14 @@ class NoryxVoiceAssistantService {
   int _framesDroppedBusy = 0;
   int _lastProcessedByKws = 0;
   int _lastWakeHits = 0;
+  int _quietFramesCount = 0;
+  bool _kwsGatePaused = false;
   double _lastRms = 0.0;
   Timer? _diagTimer;
   final List<double> _preRollBuffer = [];
   static const int _preRollMaxSamples = 4800; // ~300 ms at 16 kHz for one-breath "Hey Jarvis, ..."
+  static const double _kwsSilenceGateRms = 0.0022;
+  static const int _kwsSilenceFramesBeforePause = 8; // 800 ms quiet before skipping neural KWS
 
   static const int _sampleRate = 16000;
   static const int _maxCmdSamples = _sampleRate * 8;
@@ -511,6 +515,7 @@ class NoryxVoiceAssistantService {
   static const int _endpointSilenceMs = 900;
   static const int _callConfirmSilenceMs = 650;
   static const int _postTtsSuppressMs = 1400;
+  static const int _postChimeSuppressMs = 450;
   static const int _quietTurnCooldownMs = 2500;
   static const int _armConfirmTimeoutSeconds = 5;
   static const int _overflowLimitInWindow = 5;
@@ -566,6 +571,17 @@ class NoryxVoiceAssistantService {
   @visibleForTesting
   static bool isAllowedLockedIntent(String intent) =>
       _kSafeLockedIntents.contains(intent.trim().toLowerCase());
+
+  /// Matches verbal commands asking Jarvis / NORYX to close itself and stop the mic.
+  @visibleForTesting
+  static bool isSelfShutdownCommand(String normalizedCommand) {
+    final lower = normalizedCommand.trim().toLowerCase();
+    if (lower.isEmpty) return false;
+    return RegExp(
+      r'^(?:(?:close|shut\s*down|shutdown|stop|exit|quit|turn\s+off|kill|sleep)\s+(?:yourself|jarvis|noryx|(?:the\s+)?(?:agent|assistant|app|application|mic|microphone|listening))|'
+      r'stop\s+listening|disarm|go\s+offline|go\s+to\s+sleep|bye\s+jarvis|bye\s+noryx|good\s*bye\s+jarvis)$',
+    ).hasMatch(lower);
+  }
 
   Future<void> loadKwsSensitivity() async {
     try {
@@ -811,6 +827,8 @@ class NoryxVoiceAssistantService {
     _framesDroppedBusy = 0;
     _lastProcessedByKws = 0;
     _lastWakeHits = 0;
+    _quietFramesCount = 0;
+    _kwsGatePaused = false;
     _lastRms = 0.0;
     _ambientRmsEma = 0.0;
     _overflowTimestamps.clear();
@@ -1376,6 +1394,31 @@ class NoryxVoiceAssistantService {
       _preRollBuffer.removeRange(0, _preRollBuffer.length - _preRollMaxSamples);
     }
 
+    // Low-battery silence gate: skip neural KWS inference after 800 ms of near-silence
+    // while keeping the 300 ms pre-roll ring warm so no opening syllable is missed.
+    if (rms < _kwsSilenceGateRms) {
+      _quietFramesCount++;
+      if (_quietFramesCount >= _kwsSilenceFramesBeforePause) {
+        _kwsGatePaused = true;
+        _framesDroppedBusy++;
+        return;
+      }
+    } else {
+      final wasPaused = _kwsGatePaused;
+      _quietFramesCount = 0;
+      _kwsGatePaused = false;
+      if (wasPaused &&
+          _preRollBuffer.isNotEmpty &&
+          !_processingTurn &&
+          worker.isRunning &&
+          worker.pendingFrames < 9) {
+        try {
+          worker.addPcm(Float32List.fromList(_preRollBuffer));
+          _framesFedToKws++;
+        } catch (_) {}
+      }
+    }
+
     if (!_processingTurn && worker.isRunning && worker.pendingFrames < 10) {
       try {
         worker.addPcm(samples);
@@ -1441,6 +1484,10 @@ class NoryxVoiceAssistantService {
     holoState.value = AssistantHoloState.capturingCommand;
     diagSnapshot.value = _buildDiagSnapshot();
 
+    if (_tts.chimeOnlyReplies.value) {
+      unawaited(_tts.playChime(NoryxChimeKind.wake));
+    }
+
     // Never push WakeOverlayScreen or launch MainActivity when unlocked in background.
     unawaited(_presentWakeUi(
       inBg: inBg,
@@ -1474,8 +1521,17 @@ class NoryxVoiceAssistantService {
     }
   }
 
-  Future<void> _speakGuarded(String text) async {
+  Future<void> _speakGuarded(
+    String text, {
+    NoryxChimeKind chime = NoryxChimeKind.done,
+  }) async {
     if (!_tts.voiceRepliesEnabled.value) return;
+    await _tts.loadVoicePreferences();
+    if (_tts.chimeOnlyReplies.value) {
+      await _tts.playChime(chime);
+      _suppressKwsUntil = DateTime.now().add(const Duration(milliseconds: _postChimeSuppressMs));
+      return;
+    }
     final res = await _tts.speak(text);
     _suppressKwsUntil = DateTime.now().add(const Duration(milliseconds: _postTtsSuppressMs));
     if (!res.spoken && res.error != null) {
@@ -1570,7 +1626,8 @@ class NoryxVoiceAssistantService {
         audioEnergy.value = 0.0;
         if (isArmed.value) {
           if (!cancelledSilently) {
-            await Future<void>.delayed(const Duration(milliseconds: 1200));
+            final gapMs = _tts.chimeOnlyReplies.value ? 350 : 1200;
+            await Future<void>.delayed(Duration(milliseconds: gapMs));
           }
           if (isArmed.value && !_processingTurn) {
             holoState.value = AssistantHoloState.listening;
@@ -1824,7 +1881,7 @@ class NoryxVoiceAssistantService {
       var emptyTtsMs = 0;
       if (speakReply) {
         final ttsSw = Stopwatch()..start();
-        await _speakGuarded(msg);
+        await _speakGuarded(msg, chime: NoryxChimeKind.error);
         emptyTtsMs = ttsSw.elapsedMilliseconds;
       }
       _recordPerfSummary(
@@ -1834,6 +1891,23 @@ class NoryxVoiceAssistantService {
         speakReply: speakReply,
       );
       return (transcript: '', reply: msg, callPrompt: null);
+    }
+
+    // 2b. Verbal self-shutdown ("close yourself", "close Jarvis", "stop listening")
+    if (isSelfShutdownCommand(transcript)) {
+      const bye = 'Closed · microphone off';
+      lastReply.value = bye;
+      statusText.value = bye;
+      holoState.value = AssistantHoloState.idle;
+      if (inBg) {
+        unawaited(_bridge.updateOverlayState(state: 'speaking', text: bye, autoHideMs: 1800));
+        unawaited(_bridge.cancelWakeNotification());
+      }
+      if (speakReply) {
+        await _speakGuarded('Closing now.', chime: NoryxChimeKind.error);
+      }
+      unawaited(stop(userInitiated: true));
+      return (transcript: rawTranscript.trim(), reply: bye, callPrompt: null);
     }
 
     // 3. Enforce lock-screen protected action gate, then execute instant
@@ -1860,7 +1934,7 @@ class NoryxVoiceAssistantService {
       }
       if (speakReply) {
         final ttsSw = Stopwatch()..start();
-        await _speakGuarded(lockedReply);
+        await _speakGuarded(lockedReply, chime: NoryxChimeKind.error);
         firstTtsMs = ttsSw.elapsedMilliseconds;
       }
       turnWatch.stop();
