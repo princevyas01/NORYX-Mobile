@@ -1143,7 +1143,7 @@ class VoiceCaptureService : Service() {
             "NORYX voice activation",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Visible status while NORYX is explicitly armed for its local wake phrase."
+            description = "Visible status while NORYX is explicitly armed for Hey Jarvis."
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -1151,7 +1151,7 @@ class VoiceCaptureService : Service() {
 
     private fun buildNotification(
         title: String = "NORYX is armed",
-        text: String = "Local wake-word detection is active. Microphone is in use.",
+        text: String = "Say \"Hey Jarvis\" — offline wake detection is active.",
     ): Notification {
         val stopIntent = Intent(this, VoiceCaptureService::class.java).setAction(ACTION_STOP)
         val stopPending = PendingIntent.getService(
