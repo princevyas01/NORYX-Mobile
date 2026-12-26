@@ -1068,9 +1068,12 @@ class NoryxVoiceAssistantService {
     holoState.value = AssistantHoloState.executing;
     statusText.value = 'Processing: "$transcript"';
     final routerSw = Stopwatch()..start();
+    final handsFreeQuickCall =
+        await LocalRuntimePreferences.instance.readHandsFreeQuickCall();
     final routed = await _router.execute(
       transcript,
       principal: ActionPrincipal.interactiveUi,
+      allowInstantSavedDirectCall: handsFreeQuickCall,
     );
     routerSw.stop();
     routerMs = routerSw.elapsedMilliseconds;
@@ -1092,6 +1095,8 @@ class NoryxVoiceAssistantService {
 
     String reply;
     if (routed.handled) {
+      pendingCall.value = null;
+      _awaitingCallReply = false;
       reply = routed.message;
       lastReply.value = reply;
       holoState.value = AssistantHoloState.speaking;
