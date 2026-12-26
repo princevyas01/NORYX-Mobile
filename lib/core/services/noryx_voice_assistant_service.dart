@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
+import '../models/noryx_model_response.dart';
 import '../models/noryx_state.dart';
 import '../models/voice_audio_frame.dart';
 import '../../features/holo/noryx_holo_controller.dart';
@@ -19,6 +20,7 @@ import 'gemini_service.dart';
 import 'local_llm_service.dart';
 import 'local_runtime_preferences.dart';
 import 'model_store.dart';
+import 'noryx_intent_executor.dart';
 import 'noryx_tts_service.dart';
 import 'owner_voice_service.dart';
 import 'pcm16_decoder.dart';
@@ -349,10 +351,10 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
 ///   WAKE_DETECTED (lock-screen golden particle entity!) ->
 ///   CAPTURING_COMMAND (up to 6s, auto-stops on silence) ->
 ///   VERIFYING_OWNER (real WeSpeaker/3D-Speaker ONNX cosine match if enrolled) ->
-///   RECOGNISING_SPEECH (warm Whisper Tiny/Base int8 offline ASR w/ 45s idle unload) ->
+///   RECOGNISING_SPEECH (warm Moonshine Base EN default, or Whisper Base EN Cold/Noisy w/ 45s idle unload) ->
 ///   EXECUTING (smart normalized ActionRouter, Quick Contacts FIRST, or local Qwen2.5 LLM) ->
 ///   [IF CALL: verbal "Yes / No" confirmation -> direct ACTION_CALL when permitted!] ->
-///   SPEAKING (Kokoro/Piper + bundled lexicon-en-us.txt, or strictly-offline Android TTS fallback) ->
+///   SPEAKING (Kokoro v1.0 INT8 af_heart + espeak-ng-data + lexicon-us-en.txt, or strictly-offline Android TTS fallback) ->
 ///   ARMED (with echo suppression cooldown so NORYX never wakes on its own voice!).
 class NoryxVoiceAssistantService {
   NoryxVoiceAssistantService._() {
@@ -372,6 +374,10 @@ class NoryxVoiceAssistantService {
   final OwnerVoiceService _ownerVoice = OwnerVoiceService.instance;
   final NoryxTtsService _tts = NoryxTtsService.instance;
   final ActionRouter _router = ActionRouter();
+  late final NoryxIntentExecutor _intentExecutor = NoryxIntentExecutor(
+    router: _router,
+    bridge: _bridge,
+  );
   final _WarmAsrWorker _whisper = _WarmAsrWorker();
 
   /// Optional language hint for Whisper/SenseVoice (`'en'` skips Whisper's
@@ -426,7 +432,7 @@ class NoryxVoiceAssistantService {
     if (pack == null || lease == null) {
       await lease?.close();
       throw StateError(
-        'Download "Zipformer2 GigaSpeech 3.3M (EN)" in Model Manager → Wake word first.',
+        'Bundled wake-word pack is still installing. Open Model Manager to verify offline models.',
       );
     }
 
@@ -967,7 +973,7 @@ class NoryxVoiceAssistantService {
     final asrFiles = await _findAsrModel();
     if (asrFiles == null && !runOwnerCheck) {
       holoState.value = AssistantHoloState.error;
-      const msg = 'Download Moonshine Tiny or Whisper in Model Manager to understand voice commands.';
+      const msg = 'Offline speech recognition model is not ready yet. Open Model Manager to verify bundled models.';
       statusText.value = msg;
       lastReply.value = msg;
       if (speakReply) await _speakGuarded(msg);
@@ -1039,7 +1045,7 @@ class NoryxVoiceAssistantService {
 
     if (asrFuture == null) {
       holoState.value = AssistantHoloState.error;
-      const msg = 'Download Moonshine Tiny or Whisper in Model Manager to understand voice commands.';
+      const msg = 'Offline speech recognition model is not ready yet. Open Model Manager to verify bundled models.';
       statusText.value = msg;
       lastReply.value = msg;
       if (speakReply) await _speakGuarded(msg);
@@ -1098,7 +1104,7 @@ class NoryxVoiceAssistantService {
     } else {
       final selectedLlm = await LocalRuntimePreferences.instance.readSelectedModelPath();
       if (selectedLlm == null) {
-        reply = 'No local LLM connected. Open Model Manager to download Qwen2.5 0.5B.';
+        reply = 'No local LLM connected. Open Model Manager to load the bundled NORYX Qwen2.5 0.5B model.';
         lastReply.value = reply;
         holoState.value = AssistantHoloState.speaking;
         statusText.value = reply;
@@ -1111,60 +1117,132 @@ class NoryxVoiceAssistantService {
           await LocalLlmService.instance.load(selectedLlm);
         }
 
-        // Sentence-by-sentence streaming TTS queue: start speaking sentence 1
-        // the moment Qwen finishes it while Qwen generates sentence 2 in parallel.
-        final liveText = StringBuffer();
-        final sentenceBuf = StringBuffer();
-        Future<void> ttsChain = Future<void>.value();
-        var queuedAnySpeech = false;
-        void enqueueSentence(String rawChunk, {bool force = false}) {
-          if (!speakReply || !_tts.voiceRepliesEnabled.value) return;
-          final chunk = rawChunk.trim();
-          if (chunk.isEmpty) return;
-          if (!force && chunk.length < 16) return;
-          queuedAnySpeech = true;
-          ttsChain = ttsChain.then((_) async {
-            if (firstTtsMs < 0) firstTtsMs = turnWatch.elapsedMilliseconds;
-            holoState.value = AssistantHoloState.speaking;
-            await _speakGuarded(chunk);
-          }).catchError((_) {});
-        }
+        if (LocalLlmService.instance.isFinetunedStructuredModel) {
+          // Finetuned 27-intent structured model: NEVER display or speak raw
+          // JSON or `thought`. Stream only the extracted `reply` preview and
+          // speak strictly the executor-verified reply after safety gating.
+          final liveJson = StringBuffer();
+          final rawOutput = await LocalLlmService.instance.generate(
+            transcript,
+            maxTokensOverride: 160,
+            conciseVoiceMode: true,
+            onToken: (tok) {
+              if (llmTtftMs < 0) llmTtftMs = llmSw.elapsedMilliseconds;
+              liveJson.write(tok);
+              final rawSoFar = liveJson.toString();
+              if (!RegExp(r'"intent"\s*:\s*"chat_local"').hasMatch(rawSoFar)) {
+                return;
+              }
+              final partial = NoryxModelResponse.extractPartialReply(rawSoFar);
+              if (partial != null) {
+                final cleanPartial = sanitizeSpokenReply(partial);
+                if (cleanPartial.isNotEmpty) {
+                  lastReply.value = cleanPartial;
+                  statusText.value = cleanPartial;
+                }
+              }
+            },
+          );
+          llmSw.stop();
+          llmTotalMs = llmSw.elapsedMilliseconds;
 
-        reply = await LocalLlmService.instance.generate(
-          transcript,
-          maxTokensOverride: 96,
-          conciseVoiceMode: true,
-          onToken: (tok) {
-            if (llmTtftMs < 0) llmTtftMs = llmSw.elapsedMilliseconds;
-            liveText.write(tok);
-            sentenceBuf.write(tok);
-            final current = liveText.toString().trimLeft();
-            if (current.isNotEmpty) {
-              lastReply.value = current;
-              statusText.value = current;
+          final parsed = NoryxModelResponse.parse(rawOutput);
+          final executed = await _intentExecutor.executeResponse(
+            parsed,
+            principal: ActionPrincipal.interactiveUi,
+          );
+          reply = executed.reply;
+
+          if (executed.requiresCallConfirmation && executed.callConfirmation != null) {
+            final first = executed.callConfirmation!.contacts.first;
+            final prompt = PendingVoiceCall(
+              request: executed.callConfirmation!,
+              selected: first,
+              directCallEligible: executed.directCallEligible,
+            );
+            pendingCall.value = prompt;
+            lastReply.value = reply;
+            holoState.value = AssistantHoloState.speaking;
+            statusText.value = reply;
+            if (speakReply) {
+              final ttsSw = Stopwatch()..start();
+              await _speakGuarded(reply);
+              firstTtsMs = ttsSw.elapsedMilliseconds;
             }
-            final pending = sentenceBuf.toString();
-            final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
-            if (match != null && match.group(1)!.trim().length >= 16) {
-              final chunk = match.group(1)!;
-              sentenceBuf
-                ..clear()
-                ..write(pending.substring(match.end));
-              enqueueSentence(chunk);
-            }
-          },
-        );
-        llmSw.stop();
-        llmTotalMs = llmSw.elapsedMilliseconds;
-        lastReply.value = reply;
-        statusText.value = reply;
-        final tail = sentenceBuf.toString().trim();
-        if (tail.isNotEmpty) {
-          enqueueSentence(tail, force: true);
-        } else if (!queuedAnySpeech && speakReply) {
-          enqueueSentence(reply, force: true);
+            turnWatch.stop();
+            debugPrint(
+              'NORYX-PERF asr=${asrMs}ms spk=${spkMs}ms router=${routerMs}ms '
+              'llm_ttft=${llmTtftMs}ms llm_total=${llmTotalMs}ms tts_first=${firstTtsMs}ms '
+              'turn_total=${turnWatch.elapsedMilliseconds}ms intent=${parsed.intent}',
+            );
+            return (transcript: rawTranscript.trim(), reply: reply, callPrompt: prompt);
+          }
+
+          lastReply.value = reply;
+          holoState.value = AssistantHoloState.speaking;
+          statusText.value = reply;
+          if (speakReply) {
+            final ttsSw = Stopwatch()..start();
+            await _speakGuarded(reply);
+            firstTtsMs = ttsSw.elapsedMilliseconds;
+          }
+        } else {
+          // Sentence-by-sentence streaming TTS queue: start speaking sentence 1
+          // the moment Qwen finishes it while Qwen generates sentence 2 in parallel.
+          final liveText = StringBuffer();
+          final sentenceBuf = StringBuffer();
+          Future<void> ttsChain = Future<void>.value();
+          var queuedAnySpeech = false;
+          void enqueueSentence(String rawChunk, {bool force = false}) {
+            if (!speakReply || !_tts.voiceRepliesEnabled.value) return;
+            final chunk = sanitizeSpokenReply(rawChunk);
+            if (chunk.isEmpty) return;
+            if (!force && chunk.length < 16) return;
+            queuedAnySpeech = true;
+            ttsChain = ttsChain.then((_) async {
+              if (firstTtsMs < 0) firstTtsMs = turnWatch.elapsedMilliseconds;
+              holoState.value = AssistantHoloState.speaking;
+              await _speakGuarded(chunk);
+            }).catchError((_) {});
+          }
+
+          final rawReply = await LocalLlmService.instance.generate(
+            transcript,
+            maxTokensOverride: 96,
+            conciseVoiceMode: true,
+            onToken: (tok) {
+              if (llmTtftMs < 0) llmTtftMs = llmSw.elapsedMilliseconds;
+              liveText.write(tok);
+              sentenceBuf.write(tok);
+              final current = sanitizeSpokenReply(liveText.toString());
+              if (current.isNotEmpty) {
+                lastReply.value = current;
+                statusText.value = current;
+              }
+              final pending = sentenceBuf.toString();
+              final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
+              if (match != null && match.group(1)!.trim().length >= 16) {
+                final chunk = match.group(1)!;
+                sentenceBuf
+                  ..clear()
+                  ..write(pending.substring(match.end));
+                enqueueSentence(chunk);
+              }
+            },
+          );
+          llmSw.stop();
+          llmTotalMs = llmSw.elapsedMilliseconds;
+          reply = sanitizeSpokenReply(rawReply);
+          lastReply.value = reply;
+          statusText.value = reply;
+          final tail = sentenceBuf.toString().trim();
+          if (tail.isNotEmpty) {
+            enqueueSentence(tail, force: true);
+          } else if (!queuedAnySpeech && speakReply) {
+            enqueueSentence(reply, force: true);
+          }
+          await ttsChain;
         }
-        await ttsChain;
       }
     }
 
