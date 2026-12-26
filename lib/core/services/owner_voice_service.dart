@@ -226,7 +226,7 @@ class OwnerVoiceService {
   static const int requiredSamples = 5;
   static const int sampleRate = 16000;
   static const double minEnrollVoicedSeconds = 0.85;
-  static const double minVerifyVoicedSeconds = 0.42;
+  static const double minVerifyVoicedSeconds = 0.35;
   static const double defaultThreshold = 0.40;
   static const double minSampleConsistency = 0.45;
 
