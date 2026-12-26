@@ -142,7 +142,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
   static String? _bundledDefaultForRole(ModelRole role) => switch (role) {
         ModelRole.kws => 'kws-gigaspeech-3.3m',
         ModelRole.vad => 'vad-silero-fp32',
-        ModelRole.asr => kBundledMoonshineBaseEnId,
+        ModelRole.asr => kBundledDistilSmallEnId,
         ModelRole.tts => kBundledKokoroV1EnId,
         ModelRole.speaker => 'speaker-wespeaker-campplus-en',
         ModelRole.llm => null,
@@ -639,10 +639,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
             const SizedBox(height: 12),
             _roleSectionCard(
               role: ModelRole.asr,
-              badge: 'MOONSHINE + COLD WHISPER',
+              badge: 'DISTIL-SMALL + MOONSHINE',
               badgeColor: NoryxTheme.success,
               subtitle:
-                  'Moonshine Base EN is default (0.45% WER, fast). Switch to Whisper Base EN Cold/Noisy when congested or in a noisy room.',
+                  'Whisper Distil-Small EN is default (16.76% real Indian-accent WER, 13.45% noisy, 4.33% clean). Switch to Moonshine Base EN for faster clean-room replies.',
             ),
             const SizedBox(height: 12),
             _roleSectionCard(
@@ -658,7 +658,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
               badge: 'KOKORO V1.0 EN',
               badgeColor: NoryxTheme.success,
               subtitle:
-                  'Instant offline Android voice is default (~0.2s, strictly offline). Turn it off below for Kokoro v1.0 INT8 Studio mode (af_heart default, 1.08×).',
+                  'Kokoro v1.0 INT8 natural neural voice (af_heart, 1.08×, 3 threads, tight sentence chunking) is default ON. Optional fast offline device voice is below.',
             ),
             const SizedBox(height: 12),
             _resourceCard(),
@@ -1208,11 +1208,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
                     dense: true,
                     contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
                     title: const Text(
-                      'Instant offline device voice (recommended)',
+                      'Fast offline device voice (less natural, faster)',
                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                     ),
                     subtitle: const Text(
-                      'Replies in ~0.2s using strictly offline Android speech (no network voices). Turn off for Kokoro v1.0 INT8, which runs slower on CPU.',
+                      'Off by default so Kokoro v1.0 natural neural voice speaks. Turn on only if you prefer instant robotic offline Android speech (no network voices).',
                       style: TextStyle(fontSize: 10, color: NoryxTheme.muted, height: 1.3),
                     ),
                     value: fastEnabled,
@@ -1225,8 +1225,8 @@ class _ModelsScreenState extends State<ModelsScreen> {
                       if (mounted) {
                         _setStatus(
                           v
-                              ? 'Instant offline device voice enabled (~0.2s replies, no network voices).'
-                              : 'Studio mode enabled: Kokoro v1.0 INT8 (${NoryxTtsService.voiceOptionForSid(NoryxTtsService.instance.kokoroSpeakerId.value).label}).',
+                              ? 'Fast offline device voice enabled (no network voices; Kokoro kept as fallback).'
+                              : 'Kokoro v1.0 natural neural voice enabled (${NoryxTtsService.voiceOptionForSid(NoryxTtsService.instance.kokoroSpeakerId.value).label}).',
                         );
                       }
                     },
