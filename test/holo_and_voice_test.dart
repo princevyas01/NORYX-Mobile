@@ -144,11 +144,16 @@ void main() {
     test('defines local bundled English voice packs and retired IDs', () {
       final asrIds = localBundledVoiceEntriesForRole(ModelRole.asr).map((e) => e.id).toSet();
       final ttsIds = localBundledVoiceEntriesForRole(ModelRole.tts).map((e) => e.id).toSet();
-      expect(asrIds, equals({kBundledMoonshineBaseEnId, kBundledWhisperRobustEnId}));
+      expect(asrIds, equals({kBundledDistilSmallEnId, kBundledMoonshineBaseEnId}));
       expect(ttsIds, equals({kBundledKokoroV1EnId}));
       expect(
         kRetiredBundledModelIds,
-        containsAll(['asr-whisper-base-int8', 'tts-kokoro-en-int8', 'tts-piper-hi-rohan-int8']),
+        containsAll([
+          'asr-whisper-base-int8',
+          'asr-whisper-base-en-robust-int8',
+          'tts-kokoro-en-int8',
+          'tts-piper-hi-rohan-int8',
+        ]),
       );
     });
 
