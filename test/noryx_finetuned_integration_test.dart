@@ -737,11 +737,11 @@ void main() {
         recordedCalls.add(call);
         if (call.method == 'getBundledModelsStatus' || call.method == 'installBundledModels') {
           return <String, Object?>{
-            'bundleVersion': '2026-12-26.2',
+            'bundleVersion': '2026-12-26.3',
             'installed': call.method == 'getBundledModelsStatus',
             'installing': call.method == 'installBundledModels',
             'progressBytes': 1024,
-            'totalBytes': 1039523128,
+            'totalBytes': 1039523438,
             'currentModel': 'noryx-qwen2.5-0.5b-q4_k_m.gguf',
             'error': null,
             'modelCount': 7,
@@ -760,7 +760,7 @@ void main() {
       final statusMap = await bridge.getBundledModelsStatus();
       expect(recordedCalls.last.method, 'getBundledModelsStatus');
       expect(statusMap['installed'], isTrue);
-      expect(statusMap['bundleVersion'], '2026-12-26.2');
+      expect(statusMap['bundleVersion'], '2026-12-26.3');
     });
   });
 
