@@ -134,6 +134,7 @@ class LocalRuntimePreferences {
   static const _kokoroSpeakerIdKey = 'local_runtime_kokoro_speaker_id';
   static const _handsFreeQuickCallKey = 'local_runtime_hands_free_quick_call';
   static const _fastDeviceTtsKey = 'local_runtime_fast_device_tts_v2';
+  static const _chimeOnlyRepliesKey = 'local_runtime_chime_only_replies_v1';
   static const _kwsSensitivityKey = 'local_runtime_kws_sensitivity';
   static const Set<int> validKokoroSpeakerIds = {2, 3, 9, 16, 26};
   static const int defaultKokoroSpeakerId = 3; // af_heart
@@ -148,6 +149,7 @@ class LocalRuntimePreferences {
   int? _cachedKokoroSpeakerId;
   bool? _cachedHandsFreeQuickCall;
   bool? _cachedFastDeviceTts;
+  bool? _cachedChimeOnlyReplies;
   KwsSensitivity? _cachedKwsSensitivity;
 
   /// Last non-fatal storage recovery warning (shown transparently in Model Manager).
@@ -161,6 +163,7 @@ class LocalRuntimePreferences {
     _cachedKokoroSpeakerId = null;
     _cachedHandsFreeQuickCall = null;
     _cachedFastDeviceTts = null;
+    _cachedChimeOnlyReplies = null;
     _cachedKwsSensitivity = null;
   }
 
@@ -343,6 +346,23 @@ class LocalRuntimePreferences {
   Future<void> saveFastDeviceTts(bool enabled) async {
     await _safeWrite(_fastDeviceTtsKey, enabled ? 'true' : 'false');
     _cachedFastDeviceTts = enabled;
+  }
+
+  /// Whether NORYX replies with crisp instant chimes instead of spoken TTS.
+  /// Defaults to true for fastest execution, lowest RAM, and lowest battery use.
+  Future<bool> readChimeOnlyReplies({bool forceRefresh = false}) async {
+    if (!forceRefresh && _cachedChimeOnlyReplies != null) {
+      return _cachedChimeOnlyReplies!;
+    }
+    final raw = (await _safeRead(_chimeOnlyRepliesKey))?.trim().toLowerCase();
+    final enabled = raw == null || raw.isEmpty ? true : raw == 'true';
+    _cachedChimeOnlyReplies = enabled;
+    return enabled;
+  }
+
+  Future<void> saveChimeOnlyReplies(bool enabled) async {
+    await _safeWrite(_chimeOnlyRepliesKey, enabled ? 'true' : 'false');
+    _cachedChimeOnlyReplies = enabled;
   }
 
   /// KWS wake-word sensitivity preset (`balanced` default).
