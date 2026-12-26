@@ -143,7 +143,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!mic.isGranted || !notif.isGranted) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Grant Microphone and Notifications first to arm Hey NORYX.')),
+          const SnackBar(content: Text('Grant Microphone and Notifications first to arm Hey Jarvis.')),
         );
       }
       return;
@@ -344,11 +344,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     builder: (_, state, _) {
                       final busy = state == VoiceArmState.arming || state == VoiceArmState.stopping;
                       final (bg, fg, icon, text) = switch (state) {
-                        VoiceArmState.live => (NoryxTheme.danger, Colors.white, Icons.stop_circle_outlined, 'Stop Hey NORYX'),
+                        VoiceArmState.live => (NoryxTheme.danger, Colors.white, Icons.stop_circle_outlined, 'Stop Hey Jarvis'),
                         VoiceArmState.arming => (NoryxTheme.solarSoft, NoryxTheme.ink, Icons.hourglass_top, 'Arming…'),
                         VoiceArmState.stopping => (Colors.white24, Colors.white70, Icons.hourglass_bottom, 'Stopping…'),
                         VoiceArmState.error => (NoryxTheme.danger, Colors.white, Icons.refresh, 'Re-arm'),
-                        VoiceArmState.disarmed => (NoryxTheme.solarGold, NoryxTheme.ink, Icons.mic, 'Arm Hey NORYX'),
+                        VoiceArmState.disarmed => (NoryxTheme.solarGold, NoryxTheme.ink, Icons.mic, 'Arm Hey Jarvis'),
                       };
                       return FilledButton.icon(
                         style: FilledButton.styleFrom(
@@ -414,7 +414,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'Enable Display over other apps so "Hey NORYX" pops up on your Android Home Screen without opening the app manually, plus Battery & runtime permissions.',
+                  'Enable Display over other apps so "Hey Jarvis" pops up on your Home screen, other apps, and lock screen without opening the app, plus Battery & runtime permissions.',
                   style: TextStyle(fontSize: 11, color: NoryxTheme.inkSecondary, height: 1.3),
                 ),
                 const SizedBox(height: 8),
