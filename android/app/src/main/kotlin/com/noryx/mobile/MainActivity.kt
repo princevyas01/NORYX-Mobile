@@ -87,7 +87,7 @@ class MainActivity : FlutterFragmentActivity() {
         lastHandledWakeIntentHash = identity
         val host = NoryxVoiceChannelHost.get(applicationContext)
         Log.i("NORYX-VOICE", "wake intent handled activityResumed=${host.activityResumed}")
-        val label = intent.getStringExtra("wake_label") ?: "Hey NORYX"
+        val label = intent.getStringExtra("wake_label") ?: "Hey Jarvis"
         host.applyLockScreenWakeFlags(true)
         host.emitWakeOverlay(label)
     }
