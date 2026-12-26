@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -15,6 +16,7 @@ import '../models/recommended_model_catalog.dart';
 import '../models/speaker_model_pack.dart';
 import 'android_bridge.dart';
 import 'gguf_inspector.dart';
+import 'local_runtime_preferences.dart';
 import 'runtime_journal.dart';
 
 
@@ -836,8 +838,8 @@ class ModelStore {
       );
       KwsModelPack.validateSelectedFileNames(extractedRelPaths);
 
-      // Inject verified custom "HEY NORYX" phonetic variants from desktop j2.0
-      // (all 12 lines checked with zero missing tokens against GigaSpeech 3.3M).
+      // Inject verified 23-line cold/blocked-nose robust "HEY NORYX" phonetic
+      // variants (all checked with zero missing tokens against GigaSpeech 3.3M).
       if (entry.id == 'kws-gigaspeech-3.3m') {
         const heyNoryxKeywords =
             '▁HE Y ▁NO RI CK S @HEY_NORYX\n'
@@ -851,7 +853,18 @@ class ModelStore {
             '▁HE Y ▁NO RE CK S @HEY_NORYX\n'
             '▁HE Y ▁NO R E X @HEY_NORYX\n'
             '▁HE Y ▁NO RI K @HEY_NORYX\n'
-            '▁HE Y ▁NO R I K @HEY_NORYX\n';
+            '▁HE Y ▁NO R I K @HEY_NORYX\n'
+            '▁HE Y ▁DO RI CK S @HEY_NORYX\n'
+            '▁HE Y ▁DO RI X @HEY_NORYX\n'
+            '▁HE Y ▁DO RE CK S @HEY_NORYX\n'
+            '▁HE Y ▁DO RI K @HEY_NORYX\n'
+            '▁HE Y ▁BO RI CK S @HEY_NORYX\n'
+            '▁HE Y ▁NO R IS @HEY_NORYX\n'
+            '▁HE Y ▁NO RI CH @HEY_NORYX\n'
+            '▁HE Y ▁NO R IG @HEY_NORYX\n'
+            '▁HE Y ▁NO RI S @HEY_NORYX\n'
+            '▁HE Y ▁DA RI X @HEY_NORYX\n'
+            '▁A Y ▁NO RI X @HEY_NORYX\n';
         await File(p.join(stage.path, 'keywords.txt')).writeAsString(
           heyNoryxKeywords,
           flush: true,
@@ -1015,6 +1028,9 @@ class ModelStore {
         installed.add(llm.id);
       }
     }
+    if (llmNames.contains(kFinetunedLocalModelFileName.toLowerCase())) {
+      installed.add(kFinetunedLocalModelId);
+    }
 
     // KWS active pack
     final kwsRoot = await _roleRootDirectory(ModelRole.kws);
@@ -1045,6 +1061,13 @@ class ModelStore {
         }
       }
     }
+    // Bundled local-only voice packs (Moonshine Base EN, Whisper Robust EN, Kokoro v1.0 EN)
+    for (final entry in kLocalBundledVoiceModels) {
+      final root = await _roleRootDirectory(entry.role);
+      if (await File(p.join(root.path, entry.id, 'manifest.json')).exists()) {
+        installed.add(entry.id);
+      }
+    }
     return installed;
   }
 
@@ -1055,6 +1078,14 @@ class ModelStore {
     final file = File(p.join(dir.path, safeName));
     if (await file.exists()) await file.delete();
     await _removeFromManifest(ModelRole.llm, safeName);
+  }
+
+  /// Deletes a bundled/local directory pack by role and safe model ID.
+  Future<void> deleteRolePackById(ModelRole role, String id) async {
+    final safeId = safeModelFileName(id);
+    final root = await _roleRootDirectory(role);
+    final dir = Directory(p.join(root.path, safeId));
+    if (await dir.exists()) await dir.delete(recursive: true);
   }
 
   /// Deletes a downloaded catalog entry for non-LLM roles.
@@ -1346,6 +1377,589 @@ class ModelStore {
       if (tarFile.existsSync()) {
         try { tarFile.deleteSync(); } catch (_) {}
       }
+    }
+  }
+
+  /// Registers all bundled APK offline models found under `<supportDir>/models/`
+  /// into each role's `manifest.json` (preserving user-imported models and
+  /// custom KWS/Speaker packs), and applies default role selections ONCE per
+  /// `bundleVersion` so explicit user Disconnects are respected afterwards.
+  ///
+  /// Reads `<supportDir>/models/.bundled_manifest.json` when provided by
+  /// `BundledModelInstaller.kt`, and falls back safely to direct filesystem
+  /// inspection + SHA-256 hashing of the canonical 7 bundled model locations.
+  Future<Set<String>> registerBundledModels({
+    LocalRuntimePreferences? prefs,
+    String? bundleVersion,
+  }) async {
+    final support = _supportDirectory ?? await getApplicationSupportDirectory();
+    final modelsRoot = Directory(p.join(support.path, 'models'));
+    if (!await modelsRoot.exists()) return const {};
+
+    final registered = <String>{};
+    final manifestEntries = await _readBundledManifestFile(modelsRoot);
+    final resolvedVersion = (bundleVersion?.trim().isNotEmpty == true)
+        ? bundleVersion!.trim()
+        : (manifestEntries.bundleVersion ?? 'bundled-v1');
+
+    // Index any file metadata from `.bundled_manifest.json` by modelId.
+    final byId = <String, _BundledManifestModel>{
+      for (final m in manifestEntries.models) m.id: m,
+    };
+
+    // 1. Finetuned LLM (`models/llm/noryx-qwen2.5-0.5b-q4_k_m.gguf`)
+    final llmFile = File(p.join(modelsRoot.path, 'llm', kFinetunedLocalModelFileName));
+    if (await llmFile.exists()) {
+      final record = await _buildRecordForFile(
+        file: llmFile,
+        fallbackName: kFinetunedLocalModelFileName,
+        absolutePathInManifest: true,
+        manifestFileHint: _findBundledFileHint(
+          byId[kFinetunedLocalModelId],
+          'models/llm/$kFinetunedLocalModelFileName',
+        ),
+      );
+      if (record != null) {
+        await _mergeManifestEntryIfChanged(ModelRole.llm, record);
+        registered.add(kFinetunedLocalModelId);
+      }
+    }
+
+    // 2. VAD (`models/vad/silero_vad.onnx`)
+    final vadFile = File(p.join(modelsRoot.path, 'vad', 'silero_vad.onnx'));
+    if (await vadFile.exists()) {
+      final record = await _buildRecordForFile(
+        file: vadFile,
+        fallbackName: 'silero_vad.onnx',
+        absolutePathInManifest: true,
+        manifestFileHint: _findBundledFileHint(
+          byId['vad-silero-fp32'],
+          'models/vad/silero_vad.onnx',
+        ),
+      );
+      if (record != null) {
+        await _mergeManifestEntryIfChanged(ModelRole.vad, record);
+        registered.add('vad-silero-fp32');
+      }
+    }
+
+    // 3. KWS (`models/kws/active/` — exact 5 files, never clobber custom pack)
+    final kwsDir = Directory(p.join(modelsRoot.path, 'kws', 'active'));
+    if (await kwsDir.exists()) {
+      await _withKwsLock(() async {
+        final ok = await _ensureBundledKwsManifest(
+          kwsDir: kwsDir,
+          modelHint: byId['kws-gigaspeech-3.3m'],
+        );
+        if (ok) registered.add('kws-gigaspeech-3.3m');
+      });
+    }
+
+    // 4. Speaker (`models/speaker/wespeaker_en_voxceleb_CAM__.onnx` — single .onnx only)
+    final speakerDir = Directory(p.join(modelsRoot.path, 'speaker'));
+    if (await speakerDir.exists()) {
+      final ok = await _ensureBundledSpeakerManifest(
+        speakerDir: speakerDir,
+        modelHint: byId['speaker-wespeaker-campplus-en'],
+      );
+      if (ok) registered.add('speaker-wespeaker-campplus-en');
+    }
+
+    // 5. ASR & TTS directory packs (English-only voice upgrade)
+    const packSpecs = <({ModelRole role, String id, String license})>[
+      (
+        role: ModelRole.asr,
+        id: kBundledMoonshineBaseEnId,
+        license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
+      ),
+      (
+        role: ModelRole.asr,
+        id: kBundledWhisperRobustEnId,
+        license: 'MIT (OpenAI Whisper / sherpa-onnx)',
+      ),
+      (
+        role: ModelRole.tts,
+        id: kBundledKokoroV1EnId,
+        license: 'Apache-2.0 (Kokoro / sherpa-onnx)',
+      ),
+    ];
+    for (final spec in packSpecs) {
+      final packDir = Directory(p.join(modelsRoot.path, spec.role.name, spec.id));
+      if (!await packDir.exists()) continue;
+      final ok = await _ensureBundledPackManifest(
+        role: spec.role,
+        modelId: spec.id,
+        packDir: packDir,
+        license: spec.license,
+        modelHint: byId[spec.id],
+      );
+      if (ok) registered.add(spec.id);
+    }
+
+    // Apply default selections ONCE per bundleVersion (never override user Disconnect).
+    final runtimePrefs = prefs ?? LocalRuntimePreferences.instance;
+    final defaultsMarker = File(
+      p.join(modelsRoot.path, '.bundled_defaults_${safeModelFileName(resolvedVersion)}'),
+    );
+    if (!await defaultsMarker.exists() && registered.isNotEmpty) {
+      if (registered.contains(kFinetunedLocalModelId)) {
+        final current = await runtimePrefs.readSelectedModelPath();
+        final currentValid = current != null && await File(current).exists();
+        if (!currentValid) {
+          await runtimePrefs.selectModelPath(llmFile.path);
+        }
+      }
+      const roleDefaults = <ModelRole, String>{
+        ModelRole.kws: 'kws-gigaspeech-3.3m',
+        ModelRole.vad: 'vad-silero-fp32',
+        ModelRole.asr: kBundledMoonshineBaseEnId,
+        ModelRole.tts: kBundledKokoroV1EnId,
+        ModelRole.speaker: 'speaker-wespeaker-campplus-en',
+      };
+      for (final entry in roleDefaults.entries) {
+        if (!registered.contains(entry.value)) continue;
+        final existing = await runtimePrefs.readSelectedRoleModel(entry.key);
+        if (existing == null || kRetiredBundledModelIds.contains(existing)) {
+          await runtimePrefs.selectRoleModel(entry.key, entry.value);
+        }
+      }
+      try {
+        await defaultsMarker.writeAsString(
+          DateTime.now().toUtc().toIso8601String(),
+          flush: true,
+        );
+      } catch (_) {}
+    }
+
+    return registered;
+  }
+
+  Future<void> _mergeManifestEntryIfChanged(
+    ModelRole role,
+    ModelFileRecord record,
+  ) async {
+    final directory = await _roleDirectory(role);
+    final manifestFile = File(p.join(directory.path, 'manifest.json'));
+    if (await manifestFile.exists()) {
+      try {
+        final decoded = jsonDecode(await manifestFile.readAsString());
+        if (decoded is Map && decoded['files'] is List) {
+          for (final raw in decoded['files'] as List) {
+            if (raw is Map &&
+                raw['name'] == record.name &&
+                raw['bytes'] == record.bytes &&
+                raw['sha256'] == record.sha256) {
+              return;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    await _writeManifest(role, [record]);
+  }
+
+  Future<bool> _ensureBundledKwsManifest({
+    required Directory kwsDir,
+    _BundledManifestModel? modelHint,
+  }) async {
+    const requiredNames = <String>[
+      'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
+      'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
+      'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
+      'tokens.txt',
+      'keywords.txt',
+    ];
+    final manifestFile = File(p.join(kwsDir.path, 'manifest.json'));
+    if (await manifestFile.exists()) {
+      try {
+        final decoded = jsonDecode(await manifestFile.readAsString());
+        if (decoded is Map) {
+          final existingId = decoded['modelId']?.toString();
+          if (existingId != null && existingId != 'kws-gigaspeech-3.3m') {
+            return false; // Preserve custom user KWS pack.
+          }
+          if (decoded['files'] is List && (decoded['files'] as List).length == 5) {
+            try {
+              await KwsModelPack.inspect(kwsDir);
+              return true;
+            } catch (_) {
+              // Rewrite if files were updated by a newer bundleVersion.
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final records = <ModelFileRecord>[];
+    for (final name in requiredNames) {
+      final file = File(p.join(kwsDir.path, name));
+      if (!await file.exists()) return false;
+      final rec = await _buildRecordForFile(
+        file: file,
+        fallbackName: name,
+        absolutePathInManifest: false,
+        manifestFileHint: _findBundledFileHint(modelHint, 'models/kws/active/$name'),
+      );
+      if (rec == null) return false;
+      records.add(rec);
+    }
+
+    final manifest = <String, Object?>{
+      'role': 'kws',
+      'modelId': 'kws-gigaspeech-3.3m',
+      'status': 'imported_not_runtime_verified',
+      'updatedAt': DateTime.now().toUtc().toIso8601String(),
+      'files': records.map((r) => r.toJson()).toList(),
+      'license': 'Apache-2.0 (k2-fsa/sherpa-onnx)',
+    };
+    await _atomicWriteJson(manifestFile, manifest);
+    return true;
+  }
+
+  Future<bool> _ensureBundledSpeakerManifest({
+    required Directory speakerDir,
+    _BundledManifestModel? modelHint,
+  }) async {
+    const fileName = 'wespeaker_en_voxceleb_CAM__.onnx';
+    final onnxFiles = speakerDir
+        .listSync(followLinks: false)
+        .whereType<File>()
+        .where((f) => f.path.toLowerCase().endsWith('.onnx'))
+        .toList();
+    if (onnxFiles.length != 1 || p.basename(onnxFiles.single.path) != fileName) {
+      return false; // Preserve custom speaker model or avoid invalid state.
+    }
+    final manifestFile = File(p.join(speakerDir.path, 'manifest.json'));
+    if (await manifestFile.exists()) {
+      try {
+        final decoded = jsonDecode(await manifestFile.readAsString());
+        if (decoded is Map &&
+            decoded['role'] == 'speaker' &&
+            decoded['status'] == 'imported_not_runtime_verified' &&
+            decoded['files'] is List &&
+            (decoded['files'] as List).length == 1) {
+          final f = (decoded['files'] as List).first;
+          final stat = await onnxFiles.single.stat();
+          if (f is Map && f['name'] == fileName && f['bytes'] == stat.size) {
+            return true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    final rec = await _buildRecordForFile(
+      file: onnxFiles.single,
+      fallbackName: fileName,
+      absolutePathInManifest: false,
+      manifestFileHint: _findBundledFileHint(modelHint, 'models/speaker/$fileName'),
+    );
+    if (rec == null) return false;
+    final manifest = <String, Object?>{
+      'role': 'speaker',
+      'modelId': 'speaker-wespeaker-campplus-en',
+      'status': 'imported_not_runtime_verified',
+      'updatedAt': DateTime.now().toUtc().toIso8601String(),
+      'files': [rec.toJson()],
+      'license': 'Apache-2.0 (WeSpeaker / sherpa-onnx)',
+    };
+    await _atomicWriteJson(manifestFile, manifest);
+    return true;
+  }
+
+  Future<bool> _ensureBundledPackManifest({
+    required ModelRole role,
+    required String modelId,
+    required Directory packDir,
+    required String license,
+    _BundledManifestModel? modelHint,
+  }) async {
+    final manifestFile = File(p.join(packDir.path, 'manifest.json'));
+    if (await manifestFile.exists()) {
+      try {
+        final decoded = jsonDecode(await manifestFile.readAsString());
+        if (decoded is Map && decoded['modelId'] == modelId && decoded['files'] is List) {
+          final entries = decoded['files'] as List;
+          if (entries.isNotEmpty) return true;
+        }
+      } catch (_) {}
+    }
+
+    final records = <ModelFileRecord>[];
+    if (modelHint != null && modelHint.files.isNotEmpty) {
+      final prefix = 'models/${role.name}/$modelId/';
+      for (final f in modelHint.files) {
+        final rel = f.targetRelPath.startsWith(prefix)
+            ? f.targetRelPath.substring(prefix.length)
+            : p.basename(f.targetRelPath);
+        final file = File(p.join(packDir.path, rel));
+        if (!await file.exists()) return false;
+        final stat = await file.stat();
+        if (stat.size != f.sizeBytes) return false;
+        records.add(ModelFileRecord(name: rel, sha256: f.sha256, bytes: stat.size, path: rel));
+      }
+    } else {
+      await for (final entity in packDir.list(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        final rel = p.relative(entity.path, from: packDir.path).replaceAll('\\', '/');
+        final lower = p.basename(rel).toLowerCase();
+        if (lower.startsWith('manifest.json') || lower.endsWith('.tmp') || lower.endsWith('.part')) {
+          continue;
+        }
+        final stat = await entity.stat();
+        final digest = await _sha256FileInIsolate(entity.path);
+        records.add(ModelFileRecord(name: rel, sha256: digest, bytes: stat.size, path: rel));
+      }
+    }
+    if (records.isEmpty) return false;
+    final manifest = <String, Object?>{
+      'role': role.name,
+      'modelId': modelId,
+      'status': 'bundled_offline_verified',
+      'updatedAt': DateTime.now().toUtc().toIso8601String(),
+      'files': records.map((r) => r.toJson()).toList(),
+      'license': license,
+    };
+    await _atomicWriteJson(manifestFile, manifest);
+    return true;
+  }
+
+  Future<ModelFileRecord?> _buildRecordForFile({
+    required File file,
+    required String fallbackName,
+    required bool absolutePathInManifest,
+    _BundledManifestFile? manifestFileHint,
+  }) async {
+    final stat = await file.stat();
+    if (stat.size <= 0) return null;
+    final digest = (manifestFileHint != null &&
+            manifestFileHint.sizeBytes == stat.size &&
+            RegExp(r'^[a-f0-9]{64}$').hasMatch(manifestFileHint.sha256))
+        ? manifestFileHint.sha256
+        : await _sha256FileInIsolate(file.path);
+    return ModelFileRecord(
+      name: fallbackName,
+      sha256: digest,
+      bytes: stat.size,
+      path: absolutePathInManifest ? file.path : fallbackName,
+    );
+  }
+
+  Future<void> _atomicWriteJson(File target, Map<String, Object?> payload) async {
+    final temp = File('${target.path}.tmp');
+    await temp.writeAsString(
+      const JsonEncoder.withIndent('  ').convert(payload),
+      flush: true,
+    );
+    await temp.rename(target.path);
+  }
+
+  static _BundledManifestFile? _findBundledFileHint(
+    _BundledManifestModel? model,
+    String targetRelPath,
+  ) {
+    if (model == null) return null;
+    final normalized = targetRelPath.replaceAll('\\', '/').toLowerCase();
+    for (final f in model.files) {
+      if (f.targetRelPath.replaceAll('\\', '/').toLowerCase() == normalized) {
+        return f;
+      }
+    }
+    return null;
+  }
+
+  static Future<({String? bundleVersion, List<_BundledManifestModel> models})>
+      _readBundledManifestFile(Directory modelsRoot) async {
+    final file = File(p.join(modelsRoot.path, '.bundled_manifest.json'));
+    if (!await file.exists()) {
+      return (bundleVersion: null, models: const <_BundledManifestModel>[]);
+    }
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map) {
+        return (bundleVersion: null, models: const <_BundledManifestModel>[]);
+      }
+      final version = decoded['bundleVersion']?.toString();
+      final models = <_BundledManifestModel>[];
+      for (final rawModel in (decoded['models'] as List? ?? const [])) {
+        if (rawModel is! Map) continue;
+        final id = rawModel['id']?.toString() ?? '';
+        final role = rawModel['role']?.toString() ?? '';
+        if (id.isEmpty || role.isEmpty) continue;
+        final files = <_BundledManifestFile>[];
+        for (final rawFile in (rawModel['files'] as List? ?? const [])) {
+          if (rawFile is! Map) continue;
+          final target = rawFile['targetRelPath']?.toString() ?? '';
+          final size = (rawFile['sizeBytes'] as num?)?.toInt() ?? 0;
+          final sha = (rawFile['sha256']?.toString() ?? '').toLowerCase();
+          if (target.isEmpty || size <= 0) continue;
+          files.add(_BundledManifestFile(targetRelPath: target, sizeBytes: size, sha256: sha));
+        }
+        models.add(_BundledManifestModel(id: id, role: role, files: files));
+      }
+      return (bundleVersion: version, models: models);
+    } catch (_) {
+      return (bundleVersion: null, models: const <_BundledManifestModel>[]);
+    }
+  }
+}
+
+class _BundledManifestModel {
+  const _BundledManifestModel({
+    required this.id,
+    required this.role,
+    required this.files,
+  });
+
+  final String id;
+  final String role;
+  final List<_BundledManifestFile> files;
+}
+
+class _BundledManifestFile {
+  const _BundledManifestFile({
+    required this.targetRelPath,
+    required this.sizeBytes,
+    required this.sha256,
+  });
+
+  final String targetRelPath;
+  final int sizeBytes;
+  final String sha256;
+}
+
+/// Live state for first-launch bundled offline APK model installation.
+class BundledModelSetupState {
+  const BundledModelSetupState({
+    this.bundleVersion = '',
+    this.installed = false,
+    this.installing = false,
+    this.progressBytes = 0,
+    this.totalBytes = 0,
+    this.currentModel = '',
+    this.error,
+    this.modelCount = 0,
+    this.registeredCount = 0,
+  });
+
+  final String bundleVersion;
+  final bool installed;
+  final bool installing;
+  final int progressBytes;
+  final int totalBytes;
+  final String currentModel;
+  final String? error;
+  final int modelCount;
+  final int registeredCount;
+
+  double? get progressFraction =>
+      totalBytes > 0 ? (progressBytes / totalBytes).clamp(0.0, 1.0) : null;
+
+  static BundledModelSetupState fromNativeMap(
+    Map<String, Object?> map, {
+    int registeredCount = 0,
+  }) =>
+      BundledModelSetupState(
+        bundleVersion: map['bundleVersion']?.toString() ?? '',
+        installed: map['installed'] == true,
+        installing: map['installing'] == true,
+        progressBytes: (map['progressBytes'] as num?)?.toInt() ?? 0,
+        totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
+        currentModel: map['currentModel']?.toString() ?? '',
+        error: map['error']?.toString(),
+        modelCount: (map['modelCount'] as num?)?.toInt() ?? 0,
+        registeredCount: registeredCount,
+      );
+}
+
+/// Coordinates the non-blocking first-launch copy of APK-bundled offline models
+/// via [AndroidBridge] and registers them into [ModelStore] manifests.
+class BundledModelBootstrapper {
+  BundledModelBootstrapper._();
+
+  static final ValueNotifier<BundledModelSetupState> state =
+      ValueNotifier<BundledModelSetupState>(const BundledModelSetupState());
+
+  static Future<void>? _activeRun;
+
+  /// Canonical 7-model offline bundle IDs shipped inside the self-contained APK.
+  static const Set<String> bundledModelIds = <String>{
+    kFinetunedLocalModelId,
+    'kws-gigaspeech-3.3m',
+    'vad-silero-fp32',
+    kBundledMoonshineBaseEnId,
+    kBundledWhisperRobustEnId,
+    kBundledKokoroV1EnId,
+    'speaker-wespeaker-campplus-en',
+  };
+
+  /// Safe, idempotent, deduplicated trigger suitable for app startup or
+  /// Model Manager refresh. Never throws or blocks cold start.
+  static Future<void> ensureInstalledInBackground({
+    AndroidBridge? bridge,
+    ModelStore? store,
+    LocalRuntimePreferences? prefs,
+  }) {
+    final running = _activeRun;
+    if (running != null) return running;
+    final run = _run(
+      bridge: bridge ?? AndroidBridge(),
+      store: store ?? ModelStore(),
+      prefs: prefs ?? LocalRuntimePreferences.instance,
+    ).whenComplete(() => _activeRun = null);
+    _activeRun = run;
+    return run;
+  }
+
+  static Future<void> _run({
+    required AndroidBridge bridge,
+    required ModelStore store,
+    required LocalRuntimePreferences prefs,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      var status = await bridge.getBundledModelsStatus();
+      var parsed = BundledModelSetupState.fromNativeMap(status);
+      state.value = parsed;
+
+      if (parsed.bundleVersion.isEmpty && parsed.totalBytes == 0 && !parsed.installed) {
+        return;
+      }
+
+      if (!parsed.installed) {
+        status = await bridge.installBundledModels();
+        parsed = BundledModelSetupState.fromNativeMap(status);
+        state.value = parsed;
+
+        // Poll native copy progress while the single background thread copies assets.
+        var attempts = 0;
+        while (parsed.installing && attempts < 600) {
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+          attempts++;
+          status = await bridge.getBundledModelsStatus();
+          parsed = BundledModelSetupState.fromNativeMap(status);
+          state.value = parsed;
+        }
+      }
+
+      if (parsed.error != null && parsed.error!.isNotEmpty) {
+        return;
+      }
+      if (!parsed.installed) {
+        return;
+      }
+
+      final registered = await store.registerBundledModels(
+        prefs: prefs,
+        bundleVersion: parsed.bundleVersion,
+      );
+      state.value = BundledModelSetupState.fromNativeMap(
+        status,
+        registeredCount: registered.length,
+      );
+    } catch (error) {
+      state.value = BundledModelSetupState(
+        error: 'Offline model setup failed: $error',
+      );
     }
   }
 }
