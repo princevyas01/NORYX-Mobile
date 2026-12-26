@@ -21,6 +21,7 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
   bool _canExactAlarms = false;
   bool _accessibilityOn = false;
   bool _canDrawOverlays = false;
+  bool _isDefaultAssistant = false;
 
   @override
   void initState() {
@@ -47,6 +48,7 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
     var canExactAlarms = false;
     var accessibilityOn = false;
     var canDrawOverlays = false;
+    var isDefaultAssistant = false;
     try {
       final r = await _bridge.getBackgroundReadiness();
       ignoringBattery = r.ignoringBatteryOptimizations;
@@ -54,6 +56,9 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
       canExactAlarms = r.canScheduleExactAlarms;
       accessibilityOn = r.accessibilityEnabled;
       canDrawOverlays = r.canDrawOverlays;
+    } catch (_) {}
+    try {
+      isDefaultAssistant = await _bridge.isDefaultAssistant();
     } catch (_) {}
     if (!mounted) return;
     setState(() {
@@ -63,6 +68,7 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
       _canExactAlarms = canExactAlarms;
       _accessibilityOn = accessibilityOn;
       _canDrawOverlays = canDrawOverlays;
+      _isDefaultAssistant = isDefaultAssistant;
       _loading = false;
     });
   }
@@ -109,6 +115,14 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
   @override
   Widget build(BuildContext context) {
     final specialTiles = <(String, String, bool, VoidCallback)>[
+      (
+        'Default digital assistant',
+        _isDefaultAssistant
+            ? 'Active — NORYX holds the Android assistant role for reliable background wake'
+            : 'Off — tap Allow to set NORYX as your default digital assistant',
+        _isDefaultAssistant,
+        () => _bridge.openAssistantSettings(),
+      ),
       (
         'Display over other apps (Home-screen wake)',
         _canDrawOverlays
