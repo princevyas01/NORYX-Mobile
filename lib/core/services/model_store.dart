@@ -1465,17 +1465,17 @@ class ModelStore {
       if (ok) registered.add('speaker-wespeaker-campplus-en');
     }
 
-    // 5. ASR & TTS directory packs (English-only voice upgrade)
+    // 5. ASR & TTS directory packs (English-only voice upgrade: 2026-12-26.2)
     const packSpecs = <({ModelRole role, String id, String license})>[
+      (
+        role: ModelRole.asr,
+        id: kBundledDistilSmallEnId,
+        license: 'MIT (Hugging Face Distil-Whisper / OpenAI / sherpa-onnx)',
+      ),
       (
         role: ModelRole.asr,
         id: kBundledMoonshineBaseEnId,
         license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
-      ),
-      (
-        role: ModelRole.asr,
-        id: kBundledWhisperRobustEnId,
-        license: 'MIT (OpenAI Whisper / sherpa-onnx)',
       ),
       (
         role: ModelRole.tts,
@@ -1512,14 +1512,20 @@ class ModelStore {
       const roleDefaults = <ModelRole, String>{
         ModelRole.kws: 'kws-gigaspeech-3.3m',
         ModelRole.vad: 'vad-silero-fp32',
-        ModelRole.asr: kBundledMoonshineBaseEnId,
+        ModelRole.asr: kBundledDistilSmallEnId,
         ModelRole.tts: kBundledKokoroV1EnId,
         ModelRole.speaker: 'speaker-wespeaker-campplus-en',
       };
       for (final entry in roleDefaults.entries) {
         if (!registered.contains(entry.value)) continue;
         final existing = await runtimePrefs.readSelectedRoleModel(entry.key);
-        if (existing == null || kRetiredBundledModelIds.contains(existing)) {
+        final upgradeLegacyDefaultAsr =
+            entry.key == ModelRole.asr &&
+            entry.value == kBundledDistilSmallEnId &&
+            existing == kBundledMoonshineBaseEnId;
+        if (existing == null ||
+            kRetiredBundledModelIds.contains(existing) ||
+            upgradeLegacyDefaultAsr) {
           await runtimePrefs.selectRoleModel(entry.key, entry.value);
         }
       }
@@ -1886,8 +1892,8 @@ class BundledModelBootstrapper {
     kFinetunedLocalModelId,
     'kws-gigaspeech-3.3m',
     'vad-silero-fp32',
+    kBundledDistilSmallEnId,
     kBundledMoonshineBaseEnId,
-    kBundledWhisperRobustEnId,
     kBundledKokoroV1EnId,
     'speaker-wespeaker-campplus-en',
   };
