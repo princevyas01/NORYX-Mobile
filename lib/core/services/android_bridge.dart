@@ -4,6 +4,20 @@ import '../models/voice_audio_frame.dart';
 
 import '../models/noryx_state.dart';
 
+/// Read-only native microphone & wake diagnostic counters returned by
+/// `MainActivity`'s `"getVoiceDiagCounters"` MethodChannel handler.
+typedef VoiceDiagCounters = ({
+  int framesRead,
+  double rms,
+  double peak,
+  int zeroFrames,
+  String audioSource,
+  bool? isClientSilenced,
+  int overflowCount,
+  int droppedNoSink,
+  bool activityResumed,
+});
+
 class AndroidBridge {
   static const _channel = MethodChannel('com.noryx.mobile/native');
   static const _voiceAudioChannel = EventChannel('com.noryx.mobile/voice_audio');
@@ -47,6 +61,44 @@ class AndroidBridge {
   Future<void> triggerWakeOverlay({String label = 'Hey NORYX'}) =>
       _channel.invokeMethod<void>('triggerWakeOverlay', {'label': label});
   Future<void> dismissWakeOverlay() => _channel.invokeMethod<void>('dismissWakeOverlay');
+
+  /// Writes one sanitized diagnostic line to Android logcat under tag
+  /// `"NORYX-VOICE"` (truncated to <= 400 chars). Never throws.
+  Future<void> logVoiceDiag(String msg) async {
+    final sanitized = msg.replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+    final bounded = sanitized.length > 400 ? sanitized.substring(0, 400) : sanitized;
+    try {
+      await _channel.invokeMethod<void>('logVoiceDiag', {'msg': bounded});
+    } on PlatformException {
+      // Diagnostics must never disrupt voice capture or tests.
+    } on MissingPluginException {
+      // Ignored in headless / unit-test environments without native plugin.
+    }
+  }
+
+  /// Reads native microphone and wake diagnostic counters. Returns `null` if
+  /// the native handler is unavailable or fails.
+  Future<VoiceDiagCounters?> getVoiceDiagCounters() async {
+    try {
+      final map = await _channel.invokeMapMethod<String, dynamic>('getVoiceDiagCounters');
+      if (map == null) return null;
+      return (
+        framesRead: (map['framesRead'] as num?)?.toInt() ?? 0,
+        rms: (map['rms'] as num?)?.toDouble() ?? 0.0,
+        peak: (map['peak'] as num?)?.toDouble() ?? 0.0,
+        zeroFrames: (map['zeroFrames'] as num?)?.toInt() ?? 0,
+        audioSource: '${map['audioSource'] ?? 'unknown'}',
+        isClientSilenced: map['isClientSilenced'] is bool ? map['isClientSilenced'] as bool : null,
+        overflowCount: (map['overflowCount'] as num?)?.toInt() ?? 0,
+        droppedNoSink: (map['droppedNoSink'] as num?)?.toInt() ?? 0,
+        activityResumed: map['activityResumed'] == true,
+      );
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
   Future<({
     bool canUseFullScreenIntent,
     bool ignoringBatteryOptimizations,
