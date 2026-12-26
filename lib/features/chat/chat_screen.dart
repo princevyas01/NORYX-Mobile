@@ -141,7 +141,13 @@ class _ChatScreenState extends State<ChatScreen> {
     _add(true, text);
     setState(() => _busy = true);
     try {
-      final result = await _router.execute(text, principal: ActionPrincipal.interactiveUi);
+      final handsFreeQuickCall =
+          await LocalRuntimePreferences.instance.readHandsFreeQuickCall();
+      final result = await _router.execute(
+        text,
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: handsFreeQuickCall,
+      );
       if (result.requiresCallConfirmation && result.callConfirmation != null) {
         await _confirmCall(
           result.callConfirmation!,
