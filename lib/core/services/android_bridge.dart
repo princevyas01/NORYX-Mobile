@@ -47,17 +47,27 @@ class AndroidBridge {
   Future<void> triggerWakeOverlay({String label = 'Hey NORYX'}) =>
       _channel.invokeMethod<void>('triggerWakeOverlay', {'label': label});
   Future<void> dismissWakeOverlay() => _channel.invokeMethod<void>('dismissWakeOverlay');
-  Future<({bool canUseFullScreenIntent, bool ignoringBatteryOptimizations})>
-      getBackgroundReadiness() async {
+  Future<({
+    bool canUseFullScreenIntent,
+    bool ignoringBatteryOptimizations,
+    bool canScheduleExactAlarms,
+    bool accessibilityEnabled,
+    bool canDrawOverlays,
+  })> getBackgroundReadiness() async {
     final map = await _channel.invokeMapMethod<String, dynamic>('getBackgroundReadiness');
     return (
       canUseFullScreenIntent: map?['canUseFullScreenIntent'] == true,
       ignoringBatteryOptimizations: map?['ignoringBatteryOptimizations'] == true,
+      canScheduleExactAlarms: map?['canScheduleExactAlarms'] != false,
+      accessibilityEnabled: map?['accessibilityEnabled'] == true,
+      canDrawOverlays: map?['canDrawOverlays'] == true,
     );
   }
   Future<void> updateVoiceNotification({required String title, required String text}) =>
       _channel.invokeMethod<void>('updateVoiceNotification', {'title': title, 'text': text});
   Future<void> openBatterySettings() => _channel.invokeMethod<void>('openBatterySettings');
+  Future<void> openExactAlarmSettings() => _channel.invokeMethod<void>('openExactAlarmSettings');
+  Future<void> openOverlaySettings() => _channel.invokeMethod<void>('openOverlaySettings');
   Future<void> openAssistantSettings() => _channel.invokeMethod<void>('openAssistantSettings');
   Future<void> openFullScreenIntentSettings() =>
       _channel.invokeMethod<void>('openFullScreenIntentSettings');
