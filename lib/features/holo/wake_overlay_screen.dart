@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import '../../core/services/android_bridge.dart';
 import '../../core/services/noryx_tts_service.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
@@ -21,6 +24,7 @@ class _WakeOverlayScreenState extends State<WakeOverlayScreen> {
   void initState() {
     super.initState();
     _voice.overlayOpen.value = true;
+    unawaited(AndroidBridge().logVoiceDiag('overlay shown'));
   }
 
   @override
