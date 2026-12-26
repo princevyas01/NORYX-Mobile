@@ -105,13 +105,13 @@ class ActionRouter {
     text = text.replaceAll(RegExp(r'\[[A-Za-z_][^\]]*\]|\([A-Za-z][^\)]*\)'), ' ');
     // Collapse whitespace.
     text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    // Strip leading wake phrase ("Hey NORYX,", "OK Noryx", "Noryx,").
+    // Strip leading wake phrase ("Hey Jarvis,", "Jarvis,", "Hey NORYX,", "OK Noryx").
     text = text.replaceFirst(
-      RegExp(r'^(?:hey|hi|hello|ok|okay)\s+(?:noryx|norix|norax|naricks|narek|nori)\s*[,.:;!?-]*\s*', caseSensitive: false),
+      RegExp(r'^(?:hey|hi|hello|ok|okay)\s+(?:jarvis|jervis|charvis|jarwis|noryx|norix|norax|naricks|narek|nori)\s*[,.:;!?-]*\s*', caseSensitive: false),
       '',
     );
     text = text.replaceFirst(
-      RegExp(r'^(?:noryx|norix|norax)\s*[,.:;!?-]+\s*', caseSensitive: false),
+      RegExp(r'^(?:jarvis|jervis|charvis|jarwis|noryx|norix|norax)\s*[,.:;!?-]+\s*', caseSensitive: false),
       '',
     );
     // Strip repeated polite English/Hinglish/Marathi filler prefixes & trailing particles.
