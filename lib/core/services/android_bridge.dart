@@ -62,6 +62,93 @@ class AndroidBridge {
       _channel.invokeMethod<void>('triggerWakeOverlay', {'label': label});
   Future<void> dismissWakeOverlay() => _channel.invokeMethod<void>('dismissWakeOverlay');
 
+  /// Updates the lightweight native overlay pill without stealing focus or
+  /// launching `MainActivity`. Never throws in tests/headless contexts.
+  Future<void> updateOverlayState({
+    required String state,
+    required String text,
+    int? autoHideMs,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('updateOverlayState', {
+        'state': state,
+        'text': text,
+        'autoHideMs': ?autoHideMs,
+      });
+    } on PlatformException {
+      // Best-effort UI feedback; never disrupt voice capture.
+    } on MissingPluginException {
+      // Ignored in unit tests.
+    }
+  }
+
+  /// Hides the native overlay pill cleanly.
+  Future<void> hideWakeOverlay() async {
+    try {
+      await _channel.invokeMethod<void>('hideWakeOverlay');
+    } on PlatformException {
+      // Best-effort hide; never block cleanup.
+    } on MissingPluginException {
+      // Ignored in unit tests.
+    }
+  }
+
+  /// Returns whether the device is locked or screen-off. Fails closed (`true`)
+  /// on platform/plugin errors so protected actions never execute unguarded.
+  Future<bool> isDeviceLocked() async {
+    try {
+      return await _channel.invokeMethod<bool>('isDeviceLocked') ?? true;
+    } on PlatformException {
+      return true;
+    } on MissingPluginException {
+      return true;
+    }
+  }
+
+  /// Returns whether NORYX currently holds Android's default assistant role.
+  Future<bool> isDefaultAssistant() async {
+    try {
+      return await _channel.invokeMethod<bool>('isDefaultAssistant') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Persists whether the user explicitly armed Hey NORYX.
+  Future<void> setArmedPref(bool armed) async {
+    try {
+      await _channel.invokeMethod<void>('setArmedPref', {'armed': armed});
+    } on PlatformException {
+      // Best-effort persistence.
+    } on MissingPluginException {
+      // Ignored in unit tests.
+    }
+  }
+
+  /// Reads whether the user last left Hey NORYX armed.
+  Future<bool> getArmedPref() async {
+    try {
+      return await _channel.invokeMethod<bool>('getArmedPref') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Posts a non-looping notification prompting the user to re-arm Hey NORYX.
+  Future<void> showRearmNotification(String reason) async {
+    try {
+      await _channel.invokeMethod<void>('showRearmNotification', {'reason': reason});
+    } on PlatformException {
+      // Best-effort notification.
+    } on MissingPluginException {
+      // Ignored in unit tests.
+    }
+  }
+
   /// Writes one sanitized diagnostic line to Android logcat under tag
   /// `"NORYX-VOICE"` (truncated to <= 400 chars). Never throws.
   Future<void> logVoiceDiag(String msg) async {
