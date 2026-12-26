@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../core/models/noryx_state.dart';
 import '../../core/services/android_bridge.dart';
 import '../../core/services/local_runtime_preferences.dart';
+import '../../core/services/noryx_tts_service.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/services/permission_service.dart';
 import '../../core/theme/noryx_theme.dart';
@@ -48,6 +49,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _checkBackgroundReadiness();
     unawaited(NoryxVoiceAssistantService.instance.loadKwsSensitivity());
     unawaited(NoryxVoiceAssistantService.instance.refreshDefaultAssistant());
+    unawaited(NoryxTtsService.instance.loadVoicePreferences());
     unawaited(_pollMicDiag());
     _micDiagTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       unawaited(_pollMicDiag());
@@ -555,6 +557,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             onSelected: (_) => unawaited(voice.setKwsSensitivity(preset)),
                             visualDensity: VisualDensity.compact,
                           ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: NoryxTtsService.instance.chimeOnlyReplies,
+                          builder: (_, chimeOnly, _) => ChoiceChip(
+                            label: Text(
+                              chimeOnly ? 'Chime only' : 'Voice reply',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            selected: chimeOnly,
+                            onSelected: (v) => unawaited(NoryxTtsService.instance.setChimeOnlyReplies(v)),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
                       ],
                     ),
                   ],
