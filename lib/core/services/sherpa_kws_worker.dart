@@ -35,7 +35,12 @@ class SherpaKwsWorker {
   int get framesProcessedByKws => _framesProcessedByKws;
   int get wakeHits => _wakeHits;
 
-  Future<void> start(KwsModelPack pack) async {
+  Future<void> start(
+    KwsModelPack pack, {
+    double keywordsScore = 1.8,
+    double keywordsThreshold = 0.14,
+    int maxActivePaths = 6,
+  }) async {
     if (_disposed) throw StateError('KWS worker has already been disposed.');
     if (_isolate != null) throw StateError('KWS worker is already running.');
     _stopping = false;
@@ -59,6 +64,9 @@ class SherpaKwsWorker {
           'tokens': pack.tokens,
           'keywords': pack.keywords,
           'stopOnWake': stopOnWake,
+          'keywordsScore': keywordsScore,
+          'keywordsThreshold': keywordsThreshold,
+          'maxActivePaths': maxActivePaths,
         },
         onError: _events!.sendPort,
         onExit: _events!.sendPort,
@@ -242,14 +250,17 @@ Future<void> sherpaKwsWorkerMain(Map<String, Object?> args) async {
       debug: false,
       modelType: 'zipformer2',
     );
+    final keywordsScore = (args['keywordsScore'] as num?)?.toDouble() ?? 1.8;
+    final keywordsThreshold = (args['keywordsThreshold'] as num?)?.toDouble() ?? 0.14;
+    final maxActivePaths = (args['maxActivePaths'] as num?)?.toInt() ?? 6;
     spotter = sherpa.KeywordSpotter(
       sherpa.KeywordSpotterConfig(
         feat: const sherpa.FeatureConfig(sampleRate: 16000, featureDim: 80),
         model: model,
-        maxActivePaths: 4,
+        maxActivePaths: maxActivePaths,
         numTrailingBlanks: 1,
-        keywordsScore: 1.6,
-        keywordsThreshold: 0.16,
+        keywordsScore: keywordsScore,
+        keywordsThreshold: keywordsThreshold,
         keywordsFile: args['keywords']! as String,
       ),
     );
