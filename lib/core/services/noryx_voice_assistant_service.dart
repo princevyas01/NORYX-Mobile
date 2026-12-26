@@ -73,7 +73,7 @@ class _WarmAsrWorker {
   Completer<String>? _pendingDecode;
   String? _loadedKey;
   Timer? _idleTimer;
-  static const Duration _idleUnloadAfter = Duration(seconds: 45);
+  static const Duration _idleUnloadAfter = Duration(seconds: 20);
 
   bool get isLoaded => _isolate != null && _commands != null;
 
@@ -389,7 +389,11 @@ class NoryxVoiceAssistantService {
   final ValueNotifier<AssistantHoloState> holoState =
       ValueNotifier<AssistantHoloState>(AssistantHoloState.idle);
   final ValueNotifier<bool> isArmed = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> isCapturingPtt = ValueNotifier<bool>(false);
   final ValueNotifier<bool> overlayOpen = ValueNotifier<bool>(false);
+  bool appInBackground = false;
+  bool homeTabSelected = true;
+  bool get isHomeInlineActive => !appInBackground && homeTabSelected;
   final ValueNotifier<double> audioEnergy = ValueNotifier<double>(0.0);
   final ValueNotifier<String> statusText =
       ValueNotifier<String>('Stopped · microphone off');
@@ -716,6 +720,13 @@ class NoryxVoiceAssistantService {
 
   /// Captures one spoken command directly from the Assistant/Home tab and returns
   /// the transcript + reply so the screen can render it inline and speak it.
+  Future<void> _updateBgNotification(String title, String text) async {
+    if (!isArmed.value) return;
+    try {
+      await _bridge.updateVoiceNotification(title: title, text: text);
+    } catch (_) {}
+  }
+
   Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
       captureAndRunChatVoiceTurn() async {
     if (_processingTurn || _capturingCommand) {
@@ -726,6 +737,7 @@ class NoryxVoiceAssistantService {
       return (transcript: '', reply: lastReply.value, callPrompt: null);
     }
     _processingTurn = true;
+    isCapturingPtt.value = true;
     lastTranscript.value = '';
     lastReply.value = '';
     lastPerfSummary.value = '';
@@ -743,6 +755,7 @@ class NoryxVoiceAssistantService {
       );
       return outcome;
     } finally {
+      isCapturingPtt.value = false;
       _processingTurn = false;
       audioEnergy.value = 0.0;
       if (isArmed.value) {
@@ -898,9 +911,12 @@ class NoryxVoiceAssistantService {
     _awaitingCallReply = false;
     holoState.value = AssistantHoloState.wakeDetected;
     statusText.value = 'Listening… say your command';
-    overlayOpen.value = true;
-    // Never block command capture waiting on UI overlay IPC.
-    unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
+    // Keep Home-screen wake completely inline; only fire full-screen wake
+    // overlay when backgrounded, locked, or on another tab. Never pre-set
+    // overlayOpen=true here or NoryxApp skips pushing WakeOverlayScreen!
+    if (!isHomeInlineActive) {
+      unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
+    }
 
     _cmdBuffer
       ..clear()
@@ -958,11 +974,22 @@ class NoryxVoiceAssistantService {
         _applyQuietWakeCooldown();
         await dismissOverlay();
       } else if (!isExplicitPtt && outcome.transcript.isNotEmpty) {
+        if (appInBackground) {
+          unawaited(_updateBgNotification(
+            'NORYX: ${outcome.transcript}',
+            outcome.reply.isNotEmpty ? outcome.reply : 'Done',
+          ));
+        }
         // Clear stale "Listening… say your command" wake banner once handled.
         try { await _bridge.dismissWakeOverlay(); } catch (_) {}
       }
     } finally {
       audio16k.fillRange(0, audio16k.length, 0);
+      if (appInBackground) {
+        // Immediately shed heavy ASR/TTS/Speaker isolates in background so
+        // ColorOS Athena o-kill(40) never kills the armed KWS service (~15 MB).
+        unawaited(releaseIdleModels());
+      }
       if (!_awaitingCallReply) {
         _processingTurn = false;
         audioEnergy.value = 0.0;
@@ -973,6 +1000,9 @@ class NoryxVoiceAssistantService {
           if (isArmed.value && !_processingTurn) {
             holoState.value = AssistantHoloState.listening;
             statusText.value = 'Armed · say "Hey NORYX"';
+            if (appInBackground) {
+              unawaited(_updateBgNotification('NORYX is armed', 'Listening offline for Hey NORYX'));
+            }
           }
         }
       }
@@ -1170,8 +1200,19 @@ class NoryxVoiceAssistantService {
     }
 
     final rawTranscript = await asrFuture;
+    // Free heavy speaker/ASR isolates BEFORE loading Kokoro TTS or Qwen in
+    // background/low-RAM states so total RSS stays well below ColorOS o-kill.
+    if (appInBackground) {
+      unawaited(_whisper.unload());
+      unawaited(_ownerVoice.releaseIdleModels());
+    } else if (runOwnerCheck) {
+      unawaited(_ownerVoice.releaseIdleModels());
+    }
     final transcript = ActionRouter.normalizeSpokenCommand(rawTranscript);
     lastTranscript.value = rawTranscript.trim();
+    if (appInBackground && transcript.isNotEmpty) {
+      unawaited(_updateBgNotification('NORYX heard', rawTranscript.trim()));
+    }
     if (transcript.isEmpty) {
       if (!isExplicitPtt) {
         _applyQuietWakeCooldown();
