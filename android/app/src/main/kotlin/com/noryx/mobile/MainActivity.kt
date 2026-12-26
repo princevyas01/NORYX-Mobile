@@ -150,6 +150,13 @@ class MainActivity : FlutterFragmentActivity() {
                         dismissWakeOverlay()
                         result.success(null)
                     }
+                    "getBackgroundReadiness" -> result.success(getBackgroundReadiness())
+                    "updateVoiceNotification" -> {
+                        val title = call.argument<String>("title")?.trim().orEmpty().ifEmpty { "NORYX is armed" }
+                        val text = call.argument<String>("text")?.trim().orEmpty()
+                        VoiceCaptureService.updateArmedStatusNotification(this, title, text)
+                        result.success(null)
+                    }
                     "openBatterySettings" -> {
                         startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         result.success(null)
@@ -637,11 +644,30 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!VoiceCaptureService.hasActiveCapture()) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(6301)
+            manager.cancel(wakeNotificationId)
+        }
         if (intent?.action == actionWakeOverlay) {
             val label = intent.getStringExtra("wake_label") ?: "Hey NORYX"
             applyLockScreenWakeFlags(true)
             emitWakeOverlay(label)
         }
+    }
+
+    private fun getBackgroundReadiness(): Map<String, Boolean> {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val canFullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            runCatching { manager.canUseFullScreenIntent() }.getOrDefault(false)
+        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val ignoringBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { power.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
+        } else true
+        return mapOf(
+            "canUseFullScreenIntent" to canFullScreen,
+            "ignoringBatteryOptimizations" to ignoringBattery,
+        )
     }
 
     override fun onResume() {
@@ -856,7 +882,15 @@ class MainActivity : FlutterFragmentActivity() {
     private fun emitWakeOverlay(label: String) {
         val sink = wakeEventSink
         if (sink != null) {
-            runOnUiThread { sink.success(mapOf("type" to "wake_overlay", "label" to label)) }
+            runOnUiThread {
+                sink.success(
+                    mapOf(
+                        "type" to "wake_overlay",
+                        "label" to label,
+                        "inForeground" to activityResumed,
+                    )
+                )
+            }
         } else {
             pendingWakeLabel = label
         }
@@ -922,8 +956,11 @@ class MainActivity : FlutterFragmentActivity() {
             .setContentIntent(pi)
             .build()
         manager.notify(wakeNotificationId, notification)
-        if (!activityResumed && (canFullScreen || (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true)) {
-            runCatching { startActivity(wakeIntent) }
+        if (!activityResumed) {
+            VoiceCaptureService.updateArmedStatusNotification(this, "NORYX listening", label)
+            if (canFullScreen || (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true) {
+                runCatching { startActivity(wakeIntent) }
+            }
         }
     }
 
