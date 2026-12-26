@@ -82,6 +82,10 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _speakNowInline() async {
+    await NoryxVoiceAssistantService.instance.captureAndRunChatVoiceTurn();
+  }
+
   @override
   Widget build(BuildContext context) {
     final voice = NoryxVoiceAssistantService.instance;
@@ -163,7 +167,53 @@ class _HomeScreenState extends State<HomeScreen> {
                   style: const TextStyle(color: Color(0xFFF6D97C), fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+              ValueListenableBuilder<String>(
+                valueListenable: voice.lastTranscript,
+                builder: (_, transcript, _) => transcript.isEmpty
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(
+                          '“$transcript”',
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.white70, fontSize: 12),
+                        ),
+                      ),
+              ),
+              ValueListenableBuilder<String>(
+                valueListenable: voice.lastReply,
+                builder: (_, reply, _) => reply.isEmpty
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(
+                          reply,
+                          textAlign: TextAlign.center,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: NoryxTheme.solarGold, fontSize: 12, height: 1.35),
+                        ),
+                      ),
+              ),
+              ValueListenableBuilder<String>(
+                valueListenable: voice.lastPerfSummary,
+                builder: (_, perf, _) => perf.isEmpty
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Text(
+                          perf,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white54, fontSize: 10),
+                        ),
+                      ),
+              ),
+              const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -181,6 +231,16 @@ class _HomeScreenState extends State<HomeScreen> {
                       label: Text(armed ? 'Stop Hey NORYX' : 'Arm Hey NORYX'),
                     ),
                   ),
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white12,
+                      foregroundColor: NoryxTheme.solarGold,
+                      side: const BorderSide(color: Colors.white24),
+                    ),
+                    onPressed: _speakNowInline,
+                    icon: const Icon(Icons.record_voice_over, size: 18),
+                    label: const Text('Speak now'),
+                  ),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.white,
@@ -189,7 +249,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     onPressed: () => Navigator.of(context).push(
                       MaterialPageRoute(builder: (_) => const SecurityScreen()),
                     ),
-                    icon: const Icon(Icons.record_voice_over_outlined, size: 18),
+                    icon: const Icon(Icons.shield_outlined, size: 18),
                     label: const Text('Enroll Voice'),
                   ),
                 ],
@@ -231,6 +291,43 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ModelsScreen())),
               icon: const Icon(Icons.download_outlined, size: 17),
               label: const Text('Models'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text(
+              'For lock-screen wake, enable:',
+              style: TextStyle(fontSize: 11, color: NoryxTheme.muted),
+            ),
+            InkWell(
+              onTap: () => AndroidBridge().openFullScreenIntentSettings(),
+              child: const Text(
+                'Full-Screen Alerts',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: NoryxTheme.cyan,
+                  fontWeight: FontWeight.w700,
+                  decoration: TextDecoration.underline,
+                ),
+              ),
+            ),
+            const Text('·', style: TextStyle(fontSize: 11, color: NoryxTheme.muted)),
+            InkWell(
+              onTap: () => AndroidBridge().openBatterySettings(),
+              child: const Text(
+                'Unrestricted Battery',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: NoryxTheme.cyan,
+                  fontWeight: FontWeight.w700,
+                  decoration: TextDecoration.underline,
+                ),
+              ),
             ),
           ],
         ),
