@@ -146,7 +146,7 @@ void main() {
     test('defines local bundled English voice packs and retired IDs', () {
       final asrIds = localBundledVoiceEntriesForRole(ModelRole.asr).map((e) => e.id).toSet();
       final ttsIds = localBundledVoiceEntriesForRole(ModelRole.tts).map((e) => e.id).toSet();
-      expect(asrIds, equals({kBundledDistilSmallEnId, kBundledMoonshineBaseEnId}));
+      expect(asrIds, equals({kBundledDistilSmallEnId}));
       expect(ttsIds, equals({kBundledKokoroV1EnId}));
       expect(
         kRetiredBundledModelIds,
@@ -168,14 +168,14 @@ void main() {
       expect(await prefs.readKokoroSpeakerId(forceRefresh: true), equals(3));
     });
 
-    test('bundled KWS keywords.txt ships all 33 Hey NORYX variants and passes KwsModelPack.inspect', () async {
+    test('bundled KWS keywords.txt ships all 27 Hey Jarvis variants and passes KwsModelPack.inspect', () async {
       final dir = Directory('android/app/src/main/assets/bundled_models/models/kws/active');
       if (!dir.existsSync()) return;
       final file = File('${dir.path}/keywords.txt');
       final lines = file.readAsLinesSync().where((l) => l.trim().isNotEmpty).toList();
-      expect(lines.length, equals(33));
+      expect(lines.length, equals(27));
       expect(lines.length, lessThanOrEqualTo(KwsModelPack.maxKeywordLines));
-      expect(lines.every((l) => l.endsWith('@HEY_NORYX')), isTrue);
+      expect(lines.every((l) => l.endsWith('@HEY_JARVIS') || l.endsWith('@JARVIS')), isTrue);
 
       final tmp = await Directory.systemTemp.createTemp('noryx_kws_inspect_');
       try {
