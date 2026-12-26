@@ -45,6 +45,19 @@ void main() {
           'vulkanCompute': true,
         };
       }
+      if (call.method == 'getBundledModelsStatus' || call.method == 'installBundledModels') {
+        return <String, Object?>{
+          'bundleVersion': '2026-12-26.1',
+          'installed': false,
+          'installing': false,
+          'progressBytes': 0,
+          'totalBytes': 901244382,
+          'currentModel': '',
+          'error': null,
+          'modelCount': 7,
+          'manifestPath': null,
+        };
+      }
       return null;
     });
 
@@ -61,7 +74,10 @@ void main() {
     // First frame MUST already show the real Model manager content, not a blocking full-screen spinner.
     expect(find.text('CONNECTED MODELS'), findsOneWidget);
     expect(find.text('LOCAL LANGUAGE MODEL (LLM)'), findsOneWidget);
-    expect(find.text('Qwen2.5 0.5B Instruct (Q4_K_M)'), findsOneWidget);
+    expect(find.text('NORYX Qwen2.5 0.5B Finetuned (SFT+DPO, Q4_K_M)'), findsOneWidget);
+    expect(find.textContaining('Download'), findsNothing);
+    expect(find.textContaining('Hugging Face'), findsNothing);
+    expect(find.textContaining('huggingface'), findsNothing);
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.textContaining('Recovered unreadable local preference'), findsOneWidget);
   });
