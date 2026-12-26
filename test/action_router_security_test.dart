@@ -286,6 +286,184 @@ void main() {
       expect(bridge.dialerCalls, 0);
       expect(bridge.lastDirectNumber, '+919811112222');
     });
+
+    test('places instant direct call for unique Quick Contact when hands-free mode is enabled', () async {
+      final savedRouter = ActionRouter(
+        bridge: bridge,
+        auditWriter: (event, details) async {
+          auditEvents.add({'event': event, ...details});
+        },
+        savedContactLookup: (query) async => query.toLowerCase() == 'mummy'
+            ? [
+                const SavedContact(
+                  id: 7,
+                  name: 'Mummy',
+                  aliases: 'mom, maa',
+                  phoneNumber: '+919811112222',
+                  directCallAllowed: true,
+                  createdAt: 0,
+                  updatedAt: 0,
+                ),
+              ]
+            : const [],
+        directCallPermissionChecker: () async => true,
+      );
+
+      final res = await savedRouter.execute(
+        'Hey Noryx, call Mummy.',
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: true,
+      );
+
+      expect(res.handled, isTrue);
+      expect(res.requiresCallConfirmation, isFalse);
+      expect(res.fromSavedContacts, isTrue);
+      expect(res.directCallEligible, isTrue);
+      expect(res.message, 'Calling Mummy.');
+      expect(bridge.resolveCalls, 0);
+      expect(bridge.directCalls, 1);
+      expect(bridge.dialerCalls, 0);
+      expect(bridge.lastDirectNumber, '+919811112222');
+
+      final eventNames = auditEvents.map((e) => e['event']).toList();
+      expect(eventNames, containsAll([
+        'action_authorized',
+        'call_confirmation_issued',
+        'call_confirmation_accepted',
+        'action_handoff_succeeded',
+      ]));
+      final accepted = auditEvents.firstWhere((e) => e['event'] == 'call_confirmation_accepted');
+      expect(accepted['handsFreeSavedContact'], isTrue);
+      expect(accepted['directCall'], isTrue);
+      expect(auditEvents.toString(), isNot(contains('+919811112222')));
+      expect(auditEvents.toString(), isNot(contains('Mummy')));
+    });
+
+    test('still requires confirmation in hands-free mode when unsafe or ambiguous', () async {
+      var directPerm = true;
+      List<SavedContact> saved = [
+        const SavedContact(
+          id: 1,
+          name: 'Rahul Home',
+          aliases: 'rahul',
+          phoneNumber: '+919800000001',
+          directCallAllowed: true,
+          createdAt: 0,
+          updatedAt: 0,
+        ),
+        const SavedContact(
+          id: 2,
+          name: 'Rahul Work',
+          aliases: 'rahul',
+          phoneNumber: '+919800000002',
+          directCallAllowed: true,
+          createdAt: 0,
+          updatedAt: 0,
+        ),
+      ];
+      final guardedRouter = ActionRouter(
+        bridge: bridge,
+        auditWriter: (event, details) async {
+          auditEvents.add({'event': event, ...details});
+        },
+        savedContactLookup: (_) async => saved,
+        directCallPermissionChecker: () async => directPerm,
+      );
+
+      // 1. Multiple Quick Contacts match.
+      final ambig = await guardedRouter.execute(
+        'call Rahul',
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: true,
+      );
+      expect(ambig.requiresCallConfirmation, isTrue);
+      expect(bridge.directCalls, 0);
+
+      // 2. Single Quick Contact with directCallAllowed == false.
+      saved = [
+        const SavedContact(
+          id: 3,
+          name: 'Papa',
+          aliases: 'dad',
+          phoneNumber: '+919800000003',
+          directCallAllowed: false,
+          createdAt: 0,
+          updatedAt: 0,
+        ),
+      ];
+      final dialerOnly = await guardedRouter.execute(
+        'call Papa',
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: true,
+      );
+      expect(dialerOnly.requiresCallConfirmation, isTrue);
+      expect(bridge.directCalls, 0);
+
+      // 3. CALL_PHONE permission missing.
+      directPerm = false;
+      saved = [
+        const SavedContact(
+          id: 4,
+          name: 'Mummy',
+          aliases: 'mom',
+          phoneNumber: '+919811112222',
+          directCallAllowed: true,
+          createdAt: 0,
+          updatedAt: 0,
+        ),
+      ];
+      final noPerm = await guardedRouter.execute(
+        'call Mummy',
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: true,
+      );
+      expect(noPerm.requiresCallConfirmation, isTrue);
+      expect(bridge.directCalls, 0);
+
+      // 4. Android ContactsContract fallback (not in Quick Contacts).
+      directPerm = true;
+      saved = const [];
+      final fallback = await guardedRouter.execute(
+        'call Dad',
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: true,
+      );
+      expect(fallback.requiresCallConfirmation, isTrue);
+      expect(fallback.fromSavedContacts, isFalse);
+      expect(bridge.directCalls, 0);
+
+      // 5. Raw phone number.
+      final rawNumber = await guardedRouter.execute(
+        'call +919876543210',
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: true,
+      );
+      expect(rawNumber.requiresCallConfirmation, isTrue);
+      expect(rawNumber.fromSavedContacts, isFalse);
+      expect(bridge.directCalls, 0);
+
+      // 6. Untrusted languageModel principal is denied outright.
+      saved = [
+        const SavedContact(
+          id: 5,
+          name: 'Mummy',
+          aliases: 'mom',
+          phoneNumber: '+919811112222',
+          directCallAllowed: true,
+          createdAt: 0,
+          updatedAt: 0,
+        ),
+      ];
+      await expectLater(
+        () => guardedRouter.execute(
+          'call Mummy',
+          principal: ActionPrincipal.languageModel,
+          allowInstantSavedDirectCall: true,
+        ),
+        throwsA(isA<ActionSecurityException>()),
+      );
+      expect(bridge.directCalls, 0);
+    });
   });
 }
 
