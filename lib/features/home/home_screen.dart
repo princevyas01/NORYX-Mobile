@@ -5,6 +5,7 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/models/noryx_state.dart';
 import '../../core/services/android_bridge.dart';
+import '../../core/services/local_runtime_preferences.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/services/permission_service.dart';
 import '../../core/theme/noryx_theme.dart';
@@ -33,8 +34,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _canDrawOverlays = true;
   bool _hasMissingRuntimePerms = false;
   bool _requestingAllPerms = false;
-  bool _promptedBgOnArm = false;
   Timer? _micDiagTimer;
+  int _prevZeroFrames = 0;
+  final ValueNotifier<bool> _micBusyAlert = ValueNotifier<bool>(false);
   final ValueNotifier<VoiceDiagCounters?> _nativeDiag =
       ValueNotifier<VoiceDiagCounters?>(null);
 
@@ -44,6 +46,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _load();
     _checkBackgroundReadiness();
+    unawaited(NoryxVoiceAssistantService.instance.loadKwsSensitivity());
+    unawaited(NoryxVoiceAssistantService.instance.refreshDefaultAssistant());
     unawaited(_pollMicDiag());
     _micDiagTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       unawaited(_pollMicDiag());
@@ -53,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     _micDiagTimer?.cancel();
+    _micBusyAlert.dispose();
     _nativeDiag.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -61,6 +66,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _pollMicDiag() async {
     final counters = await AndroidBridge().getVoiceDiagCounters();
     if (!mounted) return;
+    if (counters != null) {
+      final zeroDelta = counters.zeroFrames - _prevZeroFrames;
+      _prevZeroFrames = counters.zeroFrames;
+      final isLive = NoryxVoiceAssistantService.instance.armState.value == VoiceArmState.live;
+      _micBusyAlert.value = counters.isClientSilenced == true ||
+          (isLive && zeroDelta >= 5 && counters.rms < 0.0005);
+    } else {
+      _micBusyAlert.value = false;
+    }
     _nativeDiag.value = counters;
   }
 
@@ -68,6 +82,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkBackgroundReadiness();
+      unawaited(NoryxVoiceAssistantService.instance.refreshDefaultAssistant());
     }
   }
 
@@ -113,8 +128,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _toggleHeyNoryx() async {
     final voice = NoryxVoiceAssistantService.instance;
-    if (voice.isArmed.value) {
-      await voice.stop();
+    final state = voice.armState.value;
+    if (state == VoiceArmState.stopping || state == VoiceArmState.arming) {
+      return;
+    }
+    if (state == VoiceArmState.live) {
+      await voice.stop(userInitiated: true);
       return;
     }
     var mic = await Permission.microphone.status;
@@ -131,12 +150,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     try {
       await voice.armWakeAssistant();
-      if (!_ignoringBattery && !_promptedBgOnArm) {
-        _promptedBgOnArm = true;
-        try {
-          await AndroidBridge().openBatterySettings();
-        } catch (_) {}
-      }
     } catch (error) {
       if (mounted) {
         final msg = '$error';
@@ -194,13 +207,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
           ),
           const Spacer(),
-          ValueListenableBuilder<bool>(
-            valueListenable: voice.isArmed,
-            builder: (_, armed, _) => _StatusPill(
-              label: armed ? 'LISTENING' : 'STOPPED',
-              color: armed ? NoryxTheme.goldInk : NoryxTheme.inkSecondary,
-              bgColor: armed ? NoryxTheme.solarSoft : NoryxTheme.surfaceAlt,
-            ),
+          ValueListenableBuilder<VoiceArmState>(
+            valueListenable: voice.armState,
+            builder: (_, state, _) {
+              final (label, color, bg) = switch (state) {
+                VoiceArmState.live => ('LIVE', NoryxTheme.goldInk, NoryxTheme.solarSoft),
+                VoiceArmState.arming => ('ARMING…', NoryxTheme.cyan, NoryxTheme.surfaceAlt),
+                VoiceArmState.stopping => ('STOPPING…', NoryxTheme.muted, NoryxTheme.surfaceAlt),
+                VoiceArmState.error => ('ERROR', Colors.white, NoryxTheme.danger),
+                VoiceArmState.disarmed => ('DISARMED', NoryxTheme.inkSecondary, NoryxTheme.surfaceAlt),
+              };
+              return _StatusPill(label: label, color: color, bgColor: bg);
+            },
           ),
         ]),
         const SizedBox(height: 18),
@@ -294,23 +312,54 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         ),
                       ),
               ),
+              ValueListenableBuilder<VoiceArmState>(
+                valueListenable: voice.armState,
+                builder: (_, state, _) => state != VoiceArmState.error
+                    ? const SizedBox.shrink()
+                    : ValueListenableBuilder<String>(
+                        valueListenable: voice.armErrorCode,
+                        builder: (_, code, _) => ValueListenableBuilder<String>(
+                          valueListenable: voice.armErrorMessage,
+                          builder: (_, msg, _) => Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: Text(
+                              '${code.isNotEmpty ? "$code: " : ""}$msg',
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.redAccent, fontSize: 11, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ),
+                      ),
+              ),
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 alignment: WrapAlignment.center,
                 children: [
-                  ValueListenableBuilder<bool>(
-                    valueListenable: voice.isArmed,
-                    builder: (_, armed, _) => FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: armed ? NoryxTheme.danger : NoryxTheme.solarGold,
-                        foregroundColor: armed ? Colors.white : NoryxTheme.ink,
-                      ),
-                      onPressed: _toggleHeyNoryx,
-                      icon: Icon(armed ? Icons.stop_circle_outlined : Icons.mic, size: 18),
-                      label: Text(armed ? 'Stop Hey NORYX' : 'Arm Hey NORYX'),
-                    ),
+                  ValueListenableBuilder<VoiceArmState>(
+                    valueListenable: voice.armState,
+                    builder: (_, state, _) {
+                      final busy = state == VoiceArmState.arming || state == VoiceArmState.stopping;
+                      final (bg, fg, icon, text) = switch (state) {
+                        VoiceArmState.live => (NoryxTheme.danger, Colors.white, Icons.stop_circle_outlined, 'Stop Hey NORYX'),
+                        VoiceArmState.arming => (NoryxTheme.solarSoft, NoryxTheme.ink, Icons.hourglass_top, 'Arming…'),
+                        VoiceArmState.stopping => (Colors.white24, Colors.white70, Icons.hourglass_bottom, 'Stopping…'),
+                        VoiceArmState.error => (NoryxTheme.danger, Colors.white, Icons.refresh, 'Re-arm'),
+                        VoiceArmState.disarmed => (NoryxTheme.solarGold, NoryxTheme.ink, Icons.mic, 'Arm Hey NORYX'),
+                      };
+                      return FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: bg,
+                          foregroundColor: fg,
+                        ),
+                        onPressed: busy ? null : _toggleHeyNoryx,
+                        icon: Icon(icon, size: 18),
+                        label: Text(text),
+                      );
+                    },
                   ),
                   ValueListenableBuilder<bool>(
                     valueListenable: voice.isCapturingPtt,
@@ -455,7 +504,64 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               icon: const Icon(Icons.download_outlined, size: 17),
               label: const Text('Models'),
             ),
+            ValueListenableBuilder<bool>(
+              valueListenable: voice.isDefaultAssistant,
+              builder: (_, isDef, _) => FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: isDef ? NoryxTheme.solarSoft : NoryxTheme.surface,
+                  foregroundColor: isDef ? NoryxTheme.goldInk : NoryxTheme.ink,
+                  side: BorderSide(color: isDef ? NoryxTheme.solarGold : NoryxTheme.hairline),
+                ),
+                onPressed: () => AndroidBridge().openAssistantSettings(),
+                icon: Icon(isDef ? Icons.check_circle : Icons.assistant_outlined, size: 17),
+                label: Text(isDef ? 'Default assistant: NORYX' : 'Set as Default Assistant'),
+              ),
+            ),
           ],
+        ),
+        const SizedBox(height: 12),
+        ValueListenableBuilder<KwsSensitivity>(
+          valueListenable: voice.kwsSensitivity,
+          builder: (_, activePreset, _) => ValueListenableBuilder<VoiceArmState>(
+            valueListenable: voice.armState,
+            builder: (_, state, _) => Card(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Text(
+                          'WAKE SENSITIVITY',
+                          style: TextStyle(fontSize: 10, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.2),
+                        ),
+                        const Spacer(),
+                        if (state == VoiceArmState.live)
+                          const Text(
+                            'Re-arm to apply',
+                            style: TextStyle(fontSize: 10, color: NoryxTheme.goldInk, fontWeight: FontWeight.w600),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final preset in KwsSensitivity.values)
+                          ChoiceChip(
+                            label: Text(preset.label, style: const TextStyle(fontSize: 11)),
+                            selected: activePreset == preset,
+                            onSelected: (_) => unawaited(voice.setKwsSensitivity(preset)),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ),
         const SizedBox(height: 24),
         const Text('MIC STATUS', style: TextStyle(fontSize: 11, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.5)),
@@ -463,6 +569,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _MicStatusCard(
           nativeDiag: _nativeDiag,
           dartDiag: voice.diagSnapshot,
+          micBusyAlert: _micBusyAlert,
         ),
         const SizedBox(height: 24),
         const Text('DEVICE TELEMETRY', style: TextStyle(fontSize: 11, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.5)),
@@ -516,48 +623,74 @@ class _MetricCard extends StatelessWidget {
 }
 
 class _MicStatusCard extends StatelessWidget {
-  const _MicStatusCard({required this.nativeDiag, required this.dartDiag});
+  const _MicStatusCard({
+    required this.nativeDiag,
+    required this.dartDiag,
+    required this.micBusyAlert,
+  });
   final ValueNotifier<VoiceDiagCounters?> nativeDiag;
   final ValueNotifier<VoiceDiagSnapshot> dartDiag;
+  final ValueNotifier<bool> micBusyAlert;
 
   @override
   Widget build(BuildContext context) => Card(
         child: Padding(
           padding: const EdgeInsets.all(14),
-          child: ValueListenableBuilder<VoiceDiagCounters?>(
-            valueListenable: nativeDiag,
-            builder: (_, n, _) => ValueListenableBuilder<VoiceDiagSnapshot>(
-              valueListenable: dartDiag,
-              builder: (_, d, _) {
-                final lines = <String>[
-                  if (n == null)
-                    'Native: unavailable'
-                  else ...[
-                    'Native: frames=${n.framesRead} rms=${n.rms.toStringAsFixed(4)} peak=${n.peak.toStringAsFixed(4)} zero=${n.zeroFrames}',
-                    'Source: ${n.audioSource} · silenced=${n.isClientSilenced ?? "n/a"} · resumed=${n.activityResumed}',
-                    'Drops: overflow=${n.overflowCount} noSink=${n.droppedNoSink}',
-                  ],
-                  'Dart: recv=${d.framesReceived} fed=${d.framesFedToKws} dropBusy=${d.framesDroppedBusy} proc=${d.framesProcessedByKws} hits=${d.wakeHits}',
-                  'State: lifecycle=${d.lifecycleState} armed=${d.armed} cmd=${d.capturingCmd} turn=${d.processingTurn}',
-                ];
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (final line in lines)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 3),
-                        child: Text(
-                          line,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontFamily: 'monospace',
-                            color: NoryxTheme.inkSecondary,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: micBusyAlert,
+            builder: (_, busy, _) => ValueListenableBuilder<VoiceDiagCounters?>(
+              valueListenable: nativeDiag,
+              builder: (_, n, _) => ValueListenableBuilder<VoiceDiagSnapshot>(
+                valueListenable: dartDiag,
+                builder: (_, d, _) {
+                  final lines = <String>[
+                    if (n == null)
+                      'Native: unavailable'
+                    else ...[
+                      'Native: frames=${n.framesRead} rms=${n.rms.toStringAsFixed(4)} peak=${n.peak.toStringAsFixed(4)} zero=${n.zeroFrames}',
+                      'Source: ${n.audioSource} · silenced=${n.isClientSilenced ?? "n/a"} · resumed=${n.activityResumed}',
+                      'Drops: overflow=${n.overflowCount} noSink=${n.droppedNoSink}',
+                    ],
+                    'Dart: recv=${d.framesReceived} fed=${d.framesFedToKws} dropBusy=${d.framesDroppedBusy} proc=${d.framesProcessedByKws} hits=${d.wakeHits}',
+                    'State: lifecycle=${d.lifecycleState} armed=${d.armed} cmd=${d.capturingCmd} turn=${d.processingTurn}',
+                  ];
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (busy)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: NoryxTheme.danger.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: NoryxTheme.danger.withValues(alpha: 0.5)),
+                          ),
+                          child: const Text(
+                            'Mic busy (silenced)',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              color: NoryxTheme.danger,
+                            ),
                           ),
                         ),
-                      ),
-                  ],
-                );
-              },
+                      for (final line in lines)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 3),
+                          child: Text(
+                            line,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: NoryxTheme.inkSecondary,
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
             ),
           ),
         ),
