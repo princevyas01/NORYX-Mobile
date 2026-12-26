@@ -185,6 +185,21 @@ class VoiceCaptureService : Service() {
             if (completed != null) publishReaderExit(completed)
         }
 
+        fun hasActiveCapture(): Boolean = synchronized(processReaderLock) {
+            processReaderReservation?.thread?.isAlive == true
+        }
+
+        fun updateArmedStatusNotification(context: Context, title: String, text: String) {
+            val active = synchronized(processReaderLock) { processReaderReservation?.owner } ?: return
+            active.mainHandler.post {
+                if (!active.running) return@post
+                runCatching {
+                    val manager = active.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    manager.notify(NOTIFICATION_ID, active.buildNotification(title = title, text = text))
+                }
+            }
+        }
+
         fun registerStartRequest(captureId: String) {
             synchronized(stoppedAckLock) {
                 latestRequestedCaptureId = captureId
