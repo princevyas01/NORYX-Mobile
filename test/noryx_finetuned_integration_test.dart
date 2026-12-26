@@ -737,14 +737,14 @@ void main() {
         recordedCalls.add(call);
         if (call.method == 'getBundledModelsStatus' || call.method == 'installBundledModels') {
           return <String, Object?>{
-            'bundleVersion': '2026-12-26.3',
+            'bundleVersion': '2026-12-26.5',
             'installed': call.method == 'getBundledModelsStatus',
             'installing': call.method == 'installBundledModels',
             'progressBytes': 1024,
-            'totalBytes': 1039523438,
+            'totalBytes': 898222642,
             'currentModel': 'noryx-qwen2.5-0.5b-q4_k_m.gguf',
             'error': null,
-            'modelCount': 7,
+            'modelCount': 6,
             'manifestPath': '/data/user/0/com.noryx.mobile/files/models/.bundled_manifest.json',
           };
         }
@@ -754,18 +754,18 @@ void main() {
       final installMap = await bridge.installBundledModels();
       expect(recordedCalls.last.method, 'installBundledModels');
       expect(installMap['installing'], isTrue);
-      expect(installMap['modelCount'], 7);
+      expect(installMap['modelCount'], 6);
       expect(installMap['manifestPath'], endsWith('.bundled_manifest.json'));
 
       final statusMap = await bridge.getBundledModelsStatus();
       expect(recordedCalls.last.method, 'getBundledModelsStatus');
       expect(statusMap['installed'], isTrue);
-      expect(statusMap['bundleVersion'], '2026-12-26.3');
+      expect(statusMap['bundleVersion'], '2026-12-26.5');
     });
   });
 
   group('Bundled offline assets manifest', () {
-    test('contains all 7 required runtime models and excludes dead intent ONNX weight', () {
+    test('contains all 6 required runtime models and excludes redundant weights', () {
       final manifestFile = File('android/app/src/main/assets/bundled_models/manifest.json');
       if (!manifestFile.existsSync()) return; // Ignored binary asset absent in clean git clones.
       final decoded = jsonDecode(manifestFile.readAsStringSync()) as Map<String, dynamic>;
@@ -776,7 +776,6 @@ void main() {
         'kws-gigaspeech-3.3m',
         'vad-silero-fp32',
         'asr-whisper-distil-small-en-int8',
-        'asr-moonshine-base-en-quantized',
         'tts-kokoro-v1-en-int8',
         'speaker-wespeaker-campplus-en',
       }));
