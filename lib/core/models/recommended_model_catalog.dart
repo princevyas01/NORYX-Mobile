@@ -582,10 +582,11 @@ const String kBundledDistilSmallEnId = 'asr-whisper-distil-small-en-int8';
 const String kBundledMoonshineBaseEnId = 'asr-moonshine-base-en-quantized';
 const String kBundledKokoroV1EnId = 'tts-kokoro-v1-en-int8';
 
-/// Retired bundled IDs replaced in `2026-12-26.1` / `2026-12-26.2`.
+/// Retired bundled IDs replaced in `2026-12-26.1` .. `2026-12-26.5`.
 const Set<String> kRetiredBundledModelIds = <String>{
   'asr-whisper-base-int8',
   'asr-whisper-base-en-robust-int8',
+  'asr-moonshine-base-en-quantized',
   'tts-kokoro-en-int8',
   'tts-piper-hi-rohan-int8',
 };
@@ -602,16 +603,6 @@ const List<LocalBundledVoiceMetadata> kLocalBundledVoiceModels = [
         'Default speech recognizer. Cuts real accent WER from 23.29% to 16.76% and noisy WER from 20.32% to 13.45% (4.33% clean, 11.27% overall).',
   ),
   LocalBundledVoiceMetadata(
-    id: kBundledMoonshineBaseEnId,
-    role: ModelRole.asr,
-    name: 'Moonshine Base EN (quantized, fast)',
-    sizeBytes: 141300566,
-    license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
-    languages: 'English (fast clean speech)',
-    summary:
-        'Optional fast clean-room mode (2.96% clean WER, 3.2× faster than Distil-Small, 23.29% real accent / 20.32% noisy).',
-  ),
-  LocalBundledVoiceMetadata(
     id: kBundledKokoroV1EnId,
     role: ModelRole.tts,
     name: 'Kokoro v1.0 EN (int8, natural)',
@@ -619,7 +610,7 @@ const List<LocalBundledVoiceMetadata> kLocalBundledVoiceModels = [
     license: 'Apache-2.0 (Kokoro / sherpa-onnx)',
     languages: 'English (5 natural voices)',
     summary:
-        'Default natural neural voice with espeak-ng-data, custom NORYX lexicon, af_heart (sid 3, 1.08×), and sentence-chunked playback.',
+        'Default natural neural voice with espeak-ng-data, custom NORYX/Jarvis lexicon, af_heart (sid 3, 1.08×), and sentence-chunked playback.',
   ),
 ];
 
