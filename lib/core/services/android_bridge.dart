@@ -74,6 +74,23 @@ class AndroidBridge {
     return hex;
   }
 
+  /// Returns live status for the offline models packaged inside the APK.
+  /// Keys: `bundleVersion`, `installed`, `installing`, `progressBytes`,
+  /// `totalBytes`, `currentModel`, `error`, `modelCount`, `manifestPath`.
+  Future<Map<String, Object?>> getBundledModelsStatus() async {
+    final map = await _channel.invokeMapMethod<String, dynamic>('getBundledModelsStatus');
+    return Map<String, Object?>.from(map ?? const <String, Object?>{});
+  }
+
+  /// Starts an idempotent background install of bundled offline models from
+  /// APK assets into `context.filesDir` (`getApplicationSupportDirectory()`).
+  /// Returns immediately with the status map; poll [getBundledModelsStatus]
+  /// for progress.
+  Future<Map<String, Object?>> installBundledModels() async {
+    final map = await _channel.invokeMapMethod<String, dynamic>('installBundledModels');
+    return Map<String, Object?>.from(map ?? const <String, Object?>{});
+  }
+
   Future<void> launchApp(String packageName) => _channel.invokeMethod<void>('launchApp', {'packageName': packageName});
 
   /// Resolves and launches ANY installed launcher app by spoken name (with
@@ -90,6 +107,37 @@ class AndroidBridge {
   Future<void> openSettings(String section) => _channel.invokeMethod<void>('openSettings', {'section': section});
   Future<void> openAccessibilitySettings() => _channel.invokeMethod<void>('openAccessibilitySettings');
   Future<String> readScreenText() async => await _channel.invokeMethod<String>('readScreenText') ?? '';
+
+  /// Returns a compact numbered Skydive-style accessibility tree:
+  /// `APP: <labelOrPkg>\n[1] role:label\n...` (max 45 nodes, <= 2500 chars).
+  /// Skips password fields and masks OTP/card-like inputs.
+  Future<String> getScreenTree() async => await _channel.invokeMethod<String>('getScreenTree') ?? '';
+
+  /// Executes a safe UI action (`tap`, `type`, `scroll`, `back`) against the
+  /// most recent accessibility snapshot. Throws `PlatformException` with code
+  /// `CONFIRMATION_REQUIRED` on sensitive tap labels, `SENSITIVE_INPUT_BLOCKED`
+  /// on password/OTP/card inputs, or `ACCESSIBILITY_DISABLED` when disabled.
+  Future<String> performUiAction({
+    required String action,
+    int? nodeId,
+    String? text,
+    String? direction,
+  }) async =>
+      await _channel.invokeMethod<String>('performUiAction', {
+        'action': action,
+        'nodeId': nodeId,
+        'text': text,
+        'direction': direction,
+      }) ??
+      'error';
+
+  /// Executes safe device controls (`volume_up`, `volume_down`, `mute`,
+  /// `media_pause`, `media_resume`, `media_next`, `media_prev`,
+  /// `brightness_up`, `brightness_down`) without requesting extra permissions.
+  Future<String> deviceControl(String control) async =>
+      await _channel.invokeMethod<String>('deviceControl', {'control': control}) ??
+      'Unsupported device control.';
+
   Future<bool> performAccessibilityAction(String action, {String? targetText}) async =>
       await _channel.invokeMethod<bool>('performAccessibilityAction', {'action': action, 'targetText': targetText}) ?? false;
 
