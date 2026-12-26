@@ -4,12 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 
+import '../../core/models/noryx_model_response.dart';
 import '../../core/models/noryx_state.dart';
 import '../../core/services/action_router.dart';
 import '../../core/services/action_security_service.dart';
 import '../../core/services/gemini_service.dart';
 import '../../core/services/local_llm_service.dart';
 import '../../core/services/local_runtime_preferences.dart';
+import '../../core/services/noryx_intent_executor.dart';
 import '../../core/services/noryx_tts_service.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
 import '../../core/theme/noryx_theme.dart';
@@ -26,15 +28,17 @@ class ChatScreen extends StatefulWidget {
 class _ChatScreenState extends State<ChatScreen> {
   final _input = TextEditingController();
   final _router = ActionRouter();
+  late final _intentExecutor = NoryxIntentExecutor(router: _router);
   final _gemini = GeminiService();
   final _localLlm = LocalLlmService.instance;
   final _tts = NoryxTtsService.instance;
   final _voice = NoryxVoiceAssistantService.instance;
-  final _messages = <({bool user, String text})>[
+  final _messages = <({bool user, String text, String? badge})>[
     (
       user: false,
       text:
           'NORYX is ready. Tap the mic to speak, or type a command like "Open WhatsApp" or "Call Mummy" (add names in Quick Contacts first). Replies are spoken aloud offline.',
+      badge: null,
     ),
   ];
   bool _busy = false;
@@ -71,9 +75,17 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
-  void _add(bool user, String text) {
+  void _add(bool user, String text, {String? badge}) {
     if (!mounted) return;
-    setState(() => _messages.add((user: user, text: text)));
+    setState(() => _messages.add((user: user, text: text, badge: badge)));
+  }
+
+  static String? _formatIntentBadge(NoryxModelResponse parsed, NoryxExecutionResult executed) {
+    if (!parsed.isStructured) return null;
+    if (executed.isRefused) return 'Blocked safely';
+    if (executed.intentOrAction == 'chat_local') return null;
+    if (executed.requiresConfirmation) return 'Needs confirmation';
+    return executed.intentOrAction.replaceAll('_', ' ');
   }
 
   Future<void> _speakReply(String text) async {
@@ -107,6 +119,7 @@ class _ChatScreenState extends State<ChatScreen> {
           pending.request,
           directCallEligible: pending.directCallEligible,
           preselected: pending.selected,
+          confirmViaVoiceService: true,
         );
       }
     } catch (e) {
@@ -147,46 +160,105 @@ class _ChatScreenState extends State<ChatScreen> {
             }
             final assistantIndex = _messages.length;
             _add(false, 'Thinking…');
-            final buffer = StringBuffer();
-            final spokenSoFar = StringBuffer();
-            Future<void> ttsChain = Future<void>.value();
-            void enqueueSpeech(String chunk, {bool force = false}) {
-              if (!_tts.voiceRepliesEnabled.value) return;
-              final clean = chunk.trim();
-              if (clean.isEmpty) return;
-              if (!force && clean.length < 18) return;
-              ttsChain = ttsChain.then((_) => _speakReply(clean)).catchError((_) {});
-            }
+            if (_localLlm.isFinetunedStructuredModel) {
+              // Structured finetuned model: never flash raw JSON or `thought`.
+              final buffer = StringBuffer();
+              final rawAnswer = await _localLlm.generate(
+                text,
+                maxTokensOverride: 160,
+                onToken: (tok) {
+                  buffer.write(tok);
+                  final rawSoFar = buffer.toString();
+                  if (!RegExp(r'"intent"\s*:\s*"chat_local"').hasMatch(rawSoFar)) {
+                    return;
+                  }
+                  final partial = NoryxModelResponse.extractPartialReply(rawSoFar);
+                  if (partial == null) return;
+                  final cleanPartial = sanitizeSpokenReply(partial);
+                  if (cleanPartial.isNotEmpty && mounted && assistantIndex < _messages.length) {
+                    setState(() {
+                      _messages[assistantIndex] = (
+                        user: false,
+                        text: cleanPartial,
+                        badge: null,
+                      );
+                    });
+                  }
+                },
+              );
+              final parsed = NoryxModelResponse.parse(rawAnswer);
+              final executed = await _intentExecutor.executeResponse(
+                parsed,
+                principal: ActionPrincipal.interactiveUi,
+              );
+              final badge = _formatIntentBadge(parsed, executed);
+              final reply = executed.reply.isEmpty
+                  ? 'The local model returned no text.'
+                  : executed.reply;
+              if (mounted && assistantIndex < _messages.length) {
+                setState(() {
+                  _messages[assistantIndex] = (
+                    user: false,
+                    text: reply,
+                    badge: badge,
+                  );
+                });
+              }
+              if (executed.requiresCallConfirmation && executed.callConfirmation != null) {
+                await _confirmCall(
+                  executed.callConfirmation!,
+                  directCallEligible: executed.directCallEligible,
+                );
+              } else {
+                await _speakReply(reply);
+              }
+            } else {
+              final buffer = StringBuffer();
+              final spokenSoFar = StringBuffer();
+              Future<void> ttsChain = Future<void>.value();
+              void enqueueSpeech(String chunk, {bool force = false}) {
+                if (!_tts.voiceRepliesEnabled.value) return;
+                final clean = sanitizeSpokenReply(chunk);
+                if (clean.isEmpty) return;
+                if (!force && clean.length < 18) return;
+                ttsChain = ttsChain.then((_) => _speakReply(clean)).catchError((_) {});
+              }
 
-            final answer = await _localLlm.generate(
-              text,
-              onToken: (tok) {
-                buffer.write(tok);
-                spokenSoFar.write(tok);
-                final currentText = buffer.toString().trimLeft();
-                if (mounted && assistantIndex < _messages.length) {
-                  setState(() {
-                    _messages[assistantIndex] = (user: false, text: currentText.isEmpty ? 'Thinking…' : currentText);
-                  });
-                }
-                final pending = spokenSoFar.toString();
-                final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
-                if (match != null && match.group(1)!.trim().length >= 16) {
-                  final sentence = match.group(1)!;
-                  spokenSoFar
-                    ..clear()
-                    ..write(pending.substring(match.end));
-                  enqueueSpeech(sentence);
-                }
-              },
-            );
-            final reply = answer.isEmpty ? 'The local model returned no text.' : answer;
-            if (mounted && assistantIndex < _messages.length) {
-              setState(() => _messages[assistantIndex] = (user: false, text: reply));
+              final answer = await _localLlm.generate(
+                text,
+                onToken: (tok) {
+                  buffer.write(tok);
+                  spokenSoFar.write(tok);
+                  final currentText = sanitizeSpokenReply(buffer.toString());
+                  if (mounted && assistantIndex < _messages.length) {
+                    setState(() {
+                      _messages[assistantIndex] = (
+                        user: false,
+                        text: currentText.isEmpty ? 'Thinking…' : currentText,
+                        badge: null,
+                      );
+                    });
+                  }
+                  final pending = spokenSoFar.toString();
+                  final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
+                  if (match != null && match.group(1)!.trim().length >= 16) {
+                    final sentence = match.group(1)!;
+                    spokenSoFar
+                      ..clear()
+                      ..write(pending.substring(match.end));
+                    enqueueSpeech(sentence);
+                  }
+                },
+              );
+              final cleanAnswer = sanitizeSpokenReply(answer);
+              final reply = cleanAnswer.isEmpty ? 'The local model returned no text.' : cleanAnswer;
+              if (mounted && assistantIndex < _messages.length) {
+                setState(() => _messages[assistantIndex] = (user: false, text: reply, badge: null));
+              }
+              final tail = spokenSoFar.toString().trim();
+              if (tail.isNotEmpty) enqueueSpeech(tail, force: true);
+              await ttsChain;
             }
-            final tail = spokenSoFar.toString().trim();
-            if (tail.isNotEmpty) enqueueSpeech(tail, force: true);
-            await ttsChain;
           }
         } catch (error) {
           final msg = 'Local inference failed. No automatic cloud fallback was attempted. Details: $error';
@@ -210,6 +282,7 @@ class _ChatScreenState extends State<ChatScreen> {
     PendingCallConfirmation request, {
     bool directCallEligible = false,
     ContactMatch? preselected,
+    bool confirmViaVoiceService = false,
   }) async {
     ContactMatch? selected = preselected;
     if (selected == null && request.contacts.length == 1) {
@@ -244,8 +317,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
     final chosen = selected;
     if (chosen == null || !mounted) {
-      await _router.cancelCall(request, principal: ActionPrincipal.interactiveUi);
-      if (mounted) _add(false, 'Call cancelled.');
+      if (confirmViaVoiceService) {
+        final msg = await _voice.resolvePendingCall(confirmed: false);
+        if (mounted) _add(false, msg);
+      } else {
+        await _router.cancelCall(request, principal: ActionPrincipal.interactiveUi);
+        if (mounted) _add(false, 'Call cancelled.');
+      }
       return;
     }
 
@@ -274,7 +352,17 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     );
     if (!mounted) {
-      await _router.cancelCall(request, principal: ActionPrincipal.interactiveUi);
+      if (confirmViaVoiceService) {
+        await _voice.resolvePendingCall(confirmed: false);
+      } else {
+        await _router.cancelCall(request, principal: ActionPrincipal.interactiveUi);
+      }
+      return;
+    }
+
+    if (confirmViaVoiceService) {
+      final msg = await _voice.resolvePendingCall(confirmed: approved == true);
+      _add(false, msg);
       return;
     }
 
@@ -456,7 +544,9 @@ class _ChatScreenState extends State<ChatScreen> {
               Expanded(
                 child: Text(
                   _selectedModelName != null
-                      ? 'Local LLM connected: $_selectedModelName (loads on demand)'
+                      ? (LocalLlmService.isFinetunedModelPath(_selectedModelName)
+                          ? 'NORYX model connected: $_selectedModelName (structured · loads on demand)'
+                          : 'Local LLM connected: $_selectedModelName (loads on demand)')
                       : 'No local LLM connected · Tap to download inside NORYX',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -483,12 +573,44 @@ class _ChatScreenState extends State<ChatScreen> {
             borderRadius: BorderRadius.circular(18),
             border: Border.all(color: message.user ? NoryxTheme.ink : NoryxTheme.hairline),
           ),
-          child: SelectableText(
-            message.text,
-            style: TextStyle(
-              height: 1.42,
-              color: message.user ? Colors.white : NoryxTheme.ink,
-            ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!message.user && message.badge != null) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  margin: const EdgeInsets.only(bottom: 6),
+                  decoration: BoxDecoration(
+                    color: message.badge == 'Blocked safely'
+                        ? NoryxTheme.danger.withValues(alpha: 0.14)
+                        : message.badge == 'Needs confirmation'
+                            ? Colors.orange.withValues(alpha: 0.16)
+                            : NoryxTheme.hairline,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    message.badge!,
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: message.badge == 'Blocked safely'
+                          ? NoryxTheme.danger
+                          : message.badge == 'Needs confirmation'
+                              ? Colors.orange.shade800
+                              : NoryxTheme.inkSecondary,
+                    ),
+                  ),
+                ),
+              ],
+              SelectableText(
+                message.text,
+                style: TextStyle(
+                  height: 1.42,
+                  color: message.user ? Colors.white : NoryxTheme.ink,
+                ),
+              ),
+            ],
           ),
         ),
       );
