@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:noryx_mobile/core/models/noryx_state.dart';
@@ -6,6 +8,8 @@ import 'package:noryx_mobile/core/services/action_router.dart';
 import 'package:noryx_mobile/core/services/action_security_service.dart';
 import 'package:noryx_mobile/core/services/gemini_service.dart';
 import 'package:noryx_mobile/core/services/local_runtime_preferences.dart';
+import 'package:noryx_mobile/core/services/noryx_tts_service.dart';
+import 'package:noryx_mobile/core/services/noryx_voice_assistant_service.dart';
 
 class _FakeStorage implements KeyValueStorage {
   final Map<String, String> values = {};
@@ -159,5 +163,60 @@ void main() {
     prefs.clearMemoryCache();
     expect(await prefs.readHandsFreeQuickCall(), isTrue);
     expect(fake.deletedKeys, contains('local_runtime_hands_free_quick_call'));
+  });
+
+  test('fast offline device TTS defaults on, persists toggles, caches, and recovers corrupt storage', () async {
+    final fake = _FakeStorage();
+    final prefs = LocalRuntimePreferences.forTesting(fake);
+
+    expect(await prefs.readFastDeviceTts(), isTrue);
+    final readsAfterDefault = fake.reads;
+    expect(await prefs.readFastDeviceTts(), isTrue);
+    expect(fake.reads, readsAfterDefault);
+
+    await prefs.saveFastDeviceTts(false);
+    expect(await prefs.readFastDeviceTts(forceRefresh: true), isFalse);
+
+    await prefs.saveFastDeviceTts(true);
+    expect(await prefs.readFastDeviceTts(forceRefresh: true), isTrue);
+
+    fake.corruptKeys.add('local_runtime_fast_device_tts');
+    prefs.clearMemoryCache();
+    expect(await prefs.readFastDeviceTts(), isTrue);
+    expect(fake.deletedKeys, contains('local_runtime_fast_device_tts'));
+  });
+
+  test('TTS sanitizer, chunking, and fast-device defaults remain intact', () {
+    expect(NoryxTtsService.instance.fastDeviceTts.value, isTrue);
+    expect(
+      NoryxTtsService.prepareForSpeech('**Status:** 75% (0.46s < 0.55s) — https://example.com'),
+      'Status: 75 percent , link',
+    );
+    final chunks = NoryxTtsService.splitIntoSpeechChunks(
+      'Battery is healthy at seventy five percent right now, '
+      'storage has plenty of free space available on device, '
+      'and all offline voice packs are verified.',
+      maxChunkChars: 100,
+    );
+    expect(chunks.length, greaterThanOrEqualTo(2));
+    for (final chunk in chunks) {
+      expect(chunk.length, lessThanOrEqualTo(100));
+    }
+  });
+
+  test('voice endpointing and RMS trim pad avoid clipping short utterances', () {
+    expect(NoryxVoiceAssistantService.debugSpeechRmsThreshold, closeTo(0.007, 1e-6));
+    expect(NoryxVoiceAssistantService.debugEndpointMinSpeechMs, equals(500));
+    expect(NoryxVoiceAssistantService.debugEndpointSilenceMs, equals(900));
+    expect(NoryxVoiceAssistantService.debugCallConfirmSilenceMs, equals(650));
+    expect(NoryxVoiceAssistantService.debugMaxCmdSamples, equals(16000 * 8));
+
+    // Synthesize 200ms soft speech flanked by 300ms silence; trim must retain 250ms head/tail pad.
+    final raw = Float32List(12800);
+    for (var i = 4800; i < 8000; i++) {
+      raw[i] = 0.015;
+    }
+    final trimmed = NoryxVoiceAssistantService.trimCommandAudioForTest(raw);
+    expect(trimmed.length, greaterThanOrEqualTo(3200 + 4000 * 2));
   });
 }
