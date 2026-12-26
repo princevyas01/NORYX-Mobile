@@ -5,6 +5,48 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../models/local_runtime_policy.dart';
 import '../models/noryx_state.dart';
 
+/// Wake-word sensitivity presets for sherpa-onnx Zipformer2 KWS.
+enum KwsSensitivity {
+  strict(
+    label: 'Strict',
+    keywordsThreshold: 0.20,
+    keywordsScore: 1.4,
+    maxActivePaths: 6,
+  ),
+  balanced(
+    label: 'Balanced',
+    keywordsThreshold: 0.14,
+    keywordsScore: 1.8,
+    maxActivePaths: 6,
+  ),
+  sensitive(
+    label: 'Sensitive',
+    keywordsThreshold: 0.10,
+    keywordsScore: 2.2,
+    maxActivePaths: 6,
+  );
+
+  const KwsSensitivity({
+    required this.label,
+    required this.keywordsThreshold,
+    required this.keywordsScore,
+    required this.maxActivePaths,
+  });
+
+  final String label;
+  final double keywordsThreshold;
+  final double keywordsScore;
+  final int maxActivePaths;
+
+  static KwsSensitivity fromStorage(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    return KwsSensitivity.values
+            .where((v) => v.name == normalized)
+            .firstOrNull ??
+        KwsSensitivity.balanced;
+  }
+}
+
 /// Minimal key-value storage seam so preference recovery is unit-testable.
 abstract interface class KeyValueStorage {
   Future<String?> read(String key);
@@ -92,6 +134,7 @@ class LocalRuntimePreferences {
   static const _kokoroSpeakerIdKey = 'local_runtime_kokoro_speaker_id';
   static const _handsFreeQuickCallKey = 'local_runtime_hands_free_quick_call';
   static const _fastDeviceTtsKey = 'local_runtime_fast_device_tts_v2';
+  static const _kwsSensitivityKey = 'local_runtime_kws_sensitivity';
   static const Set<int> validKokoroSpeakerIds = {2, 3, 9, 16, 26};
   static const int defaultKokoroSpeakerId = 3; // af_heart
 
@@ -105,6 +148,7 @@ class LocalRuntimePreferences {
   int? _cachedKokoroSpeakerId;
   bool? _cachedHandsFreeQuickCall;
   bool? _cachedFastDeviceTts;
+  KwsSensitivity? _cachedKwsSensitivity;
 
   /// Last non-fatal storage recovery warning (shown transparently in Model Manager).
   String? lastStorageWarning;
@@ -117,6 +161,7 @@ class LocalRuntimePreferences {
     _cachedKokoroSpeakerId = null;
     _cachedHandsFreeQuickCall = null;
     _cachedFastDeviceTts = null;
+    _cachedKwsSensitivity = null;
   }
 
   Future<String?> _safeRead(String key) async {
@@ -298,6 +343,22 @@ class LocalRuntimePreferences {
   Future<void> saveFastDeviceTts(bool enabled) async {
     await _safeWrite(_fastDeviceTtsKey, enabled ? 'true' : 'false');
     _cachedFastDeviceTts = enabled;
+  }
+
+  /// KWS wake-word sensitivity preset (`balanced` default).
+  Future<KwsSensitivity> readKwsSensitivity({bool forceRefresh = false}) async {
+    if (!forceRefresh && _cachedKwsSensitivity != null) {
+      return _cachedKwsSensitivity!;
+    }
+    final raw = await _safeRead(_kwsSensitivityKey);
+    final preset = KwsSensitivity.fromStorage(raw);
+    _cachedKwsSensitivity = preset;
+    return preset;
+  }
+
+  Future<void> saveKwsSensitivity(KwsSensitivity preset) async {
+    await _safeWrite(_kwsSensitivityKey, preset.name);
+    _cachedKwsSensitivity = preset;
   }
 
   /// Drops cached values so tests or manual refreshes re-read from storage.
