@@ -505,6 +505,7 @@ class VoiceCaptureService : Service() {
                 }
             }
             ACTION_STOP -> {
+                Log.i(DIAG_TAG, "onStartCommand ACTION_STOP")
                 requestUserStop()
             }
             ACTION_UPDATE_OVERLAY -> {
@@ -557,6 +558,11 @@ class VoiceCaptureService : Service() {
             if (current != null) captureThread = null
             releaseCaptureWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching {
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.cancel(NOTIFICATION_ID)
+            }
+            Log.i(DIAG_TAG, "service stopped cleanly explicitUser=$explicitUserStopRequested")
             stopSelf()
         }
     }
@@ -1118,6 +1124,7 @@ class VoiceCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        Log.i(DIAG_TAG, "VoiceCaptureService onDestroy explicitUser=$explicitUserStopRequested running=$running")
         stopCapture()
         hideOverlay(this)
         if (captureThread?.isAlive != true) {
