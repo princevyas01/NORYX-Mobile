@@ -37,9 +37,14 @@ class _NoryxAppState extends State<NoryxApp> {
     _initialize();
     _wakeOverlaySub = AndroidBridge().wakeOverlayEvents.listen((event) {
       if (event is Map && event['type'] == 'wake_overlay') {
+        final voice = NoryxVoiceAssistantService.instance;
+        final inFg = event['inForeground'] == true;
+        // Keep Home-screen wake inline without jumping to full screen;
+        // open WakeOverlayScreen for background, lock-screen, or other tabs.
+        if (inFg && voice.homeTabSelected) return;
         final nav = noryxNavigatorKey.currentState;
-        if (nav != null && !NoryxVoiceAssistantService.instance.overlayOpen.value) {
-          NoryxVoiceAssistantService.instance.overlayOpen.value = true;
+        if (nav != null && !voice.overlayOpen.value) {
+          voice.overlayOpen.value = true;
           nav.push(MaterialPageRoute(builder: (_) => const WakeOverlayScreen()));
         }
       }
@@ -164,16 +169,18 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final inBg = state != AppLifecycleState.resumed;
+    NoryxVoiceAssistantService.instance.appInBackground = inBg;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      // NORYX does not keep an LLM loaded for background inference.
+      // NORYX does not keep heavy LLM/ASR/TTS/Speaker isolates in RAM in the
+      // background (only the ~15 MB KWS worker stays alive when armed) so
+      // ColorOS o-kill(40) cannot terminate the armed microphone service.
       if (LocalLlmService.instance.hasActiveWork) {
         unawaited(LocalLlmService.instance.unload());
       }
-      if (!NoryxVoiceAssistantService.instance.isArmed.value) {
-        unawaited(NoryxVoiceAssistantService.instance.releaseIdleModels());
-      }
+      unawaited(NoryxVoiceAssistantService.instance.releaseIdleModels());
     }
   }
   final _pages = const [
@@ -275,7 +282,10 @@ class _NoryxShellState extends State<NoryxShell> with WidgetsBindingObserver {
                 return Expanded(
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => setState(() => _index = i),
+                    onTap: () {
+                      setState(() => _index = i);
+                      NoryxVoiceAssistantService.instance.homeTabSelected = (i == 0);
+                    },
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 180),
                       margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
