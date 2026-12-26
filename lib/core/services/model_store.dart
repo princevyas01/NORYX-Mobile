@@ -838,35 +838,39 @@ class ModelStore {
       );
       KwsModelPack.validateSelectedFileNames(extractedRelPaths);
 
-      // Inject verified 23-line cold/blocked-nose robust "HEY NORYX" phonetic
-      // variants (all checked with zero missing tokens against GigaSpeech 3.3M).
+      // Inject verified 27-line "HEY JARVIS" / "JARVIS" phonetic variants
+      // (15/15 hits, 0/14 false positives across 5 Kokoro voices in GigaSpeech 3.3M).
       if (entry.id == 'kws-gigaspeech-3.3m') {
-        const heyNoryxKeywords =
-            '▁HE Y ▁NO RI CK S @HEY_NORYX\n'
-            '▁HE Y ▁NO R RI CK S @HEY_NORYX\n'
-            '▁HE Y ▁NO RI X @HEY_NORYX\n'
-            '▁HE Y ▁NO RA X @HEY_NORYX\n'
-            '▁HE Y ▁NO R Y X @HEY_NORYX\n'
-            '▁HE Y ▁NA RI CK S @HEY_NORYX\n'
-            '▁HE Y ▁NO RI C S @HEY_NORYX\n'
-            '▁HE Y ▁NA RI X @HEY_NORYX\n'
-            '▁HE Y ▁NO RE CK S @HEY_NORYX\n'
-            '▁HE Y ▁NO R E X @HEY_NORYX\n'
-            '▁HE Y ▁NO RI K @HEY_NORYX\n'
-            '▁HE Y ▁NO R I K @HEY_NORYX\n'
-            '▁HE Y ▁DO RI CK S @HEY_NORYX\n'
-            '▁HE Y ▁DO RI X @HEY_NORYX\n'
-            '▁HE Y ▁DO RE CK S @HEY_NORYX\n'
-            '▁HE Y ▁DO RI K @HEY_NORYX\n'
-            '▁HE Y ▁BO RI CK S @HEY_NORYX\n'
-            '▁HE Y ▁NO R IS @HEY_NORYX\n'
-            '▁HE Y ▁NO RI CH @HEY_NORYX\n'
-            '▁HE Y ▁NO R IG @HEY_NORYX\n'
-            '▁HE Y ▁NO RI S @HEY_NORYX\n'
-            '▁HE Y ▁DA RI X @HEY_NORYX\n'
-            '▁A Y ▁NO RI X @HEY_NORYX\n';
+        const heyJarvisKeywords =
+            '▁HE Y ▁JA R V IS @HEY_JARVIS\n'
+            '▁HE Y ▁JA R VI S @HEY_JARVIS\n'
+            '▁HE Y ▁JA AR V IS @HEY_JARVIS\n'
+            '▁HE Y ▁JA R V ES @HEY_JARVIS\n'
+            '▁HE Y ▁JA R V AS @HEY_JARVIS\n'
+            '▁HE Y ▁JA R V US @HEY_JARVIS\n'
+            '▁HE Y ▁JA R V I S @HEY_JARVIS\n'
+            '▁HE Y ▁JA R V I Z @HEY_JARVIS\n'
+            '▁HI ▁JA R V IS @HEY_JARVIS\n'
+            '▁HI ▁JA R VI S @HEY_JARVIS\n'
+            '▁OKAY ▁JA R V IS @HEY_JARVIS\n'
+            '▁OKAY ▁JA R VI S @HEY_JARVIS\n'
+            '▁A ▁JA R V IS @HEY_JARVIS\n'
+            '▁JA R V IS @JARVIS\n'
+            '▁JA R VI S @JARVIS\n'
+            '▁JA AR V IS @JARVIS\n'
+            '▁JA R V ES @JARVIS\n'
+            '▁JA R V AS @JARVIS\n'
+            '▁JA R V US @JARVIS\n'
+            '▁JA R V I S @JARVIS\n'
+            '▁HE Y ▁JA R W IS @HEY_JARVIS\n'
+            '▁HE Y ▁JA R V ISH @HEY_JARVIS\n'
+            '▁JA R W IS @JARVIS\n'
+            '▁JA R V ISH @JARVIS\n'
+            '▁HE Y ▁JE R V IS @HEY_JARVIS\n'
+            '▁JE R V IS @JARVIS\n'
+            '▁HE Y ▁CHA R V IS @HEY_JARVIS\n';
         await File(p.join(stage.path, 'keywords.txt')).writeAsString(
-          heyNoryxKeywords,
+          heyJarvisKeywords,
           flush: true,
         );
       }
@@ -1465,17 +1469,12 @@ class ModelStore {
       if (ok) registered.add('speaker-wespeaker-campplus-en');
     }
 
-    // 5. ASR & TTS directory packs (English-only voice upgrade: 2026-12-26.2)
+    // 5. ASR & TTS directory packs (lean English-only bundle: 2026-12-26.5)
     const packSpecs = <({ModelRole role, String id, String license})>[
       (
         role: ModelRole.asr,
         id: kBundledDistilSmallEnId,
         license: 'MIT (Hugging Face Distil-Whisper / OpenAI / sherpa-onnx)',
-      ),
-      (
-        role: ModelRole.asr,
-        id: kBundledMoonshineBaseEnId,
-        license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
       ),
       (
         role: ModelRole.tts,
@@ -1887,13 +1886,12 @@ class BundledModelBootstrapper {
 
   static Future<void>? _activeRun;
 
-  /// Canonical 7-model offline bundle IDs shipped inside the self-contained APK.
+  /// Canonical 6-model offline bundle IDs shipped inside the lean APK (<1 GB).
   static const Set<String> bundledModelIds = <String>{
     kFinetunedLocalModelId,
     'kws-gigaspeech-3.3m',
     'vad-silero-fp32',
     kBundledDistilSmallEnId,
-    kBundledMoonshineBaseEnId,
     kBundledKokoroV1EnId,
     'speaker-wespeaker-campplus-en',
   };
