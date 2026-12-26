@@ -27,3 +27,14 @@ __pycache__/
 *.py[cod]
 
 **/.cxx/
+**/.gradle/
+
+# Local trained ML model binaries and archive (never commit).
+noryx_trained_models.zip
+ml/trained_artifacts/
+android/app/src/main/assets/bundled_models/
+.tmp_bundled_models/
+*.gguf
+*.onnx
+*.ort
+*.zip
