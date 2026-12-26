@@ -155,6 +155,11 @@ class ActionRouter {
     if (hinglishCall != null) {
       return 'call ${hinglishCall.group(1)!.trim()}';
     }
+    // Keep Hinglish/Marathi device-control phrases intact so generic
+    // open/play rewrites below never swallow them as app or song names.
+    if (_matchDeviceControl(text.toLowerCase()) != null) {
+      return text;
+    }
     // Normalize Hinglish/Marathi "X [zara] kholo / khol do / open kar / chalu karo" -> "open X".
     final hinglishOpen = RegExp(
       r'^(.+?)\s+(?:zara\s+|thoda\s+)?(?:kholo|khol do|khol|open karo|open kar|chalu karo|chalu kar|start karo|start kar)$',
@@ -416,6 +421,23 @@ class ActionRouter {
       } on PlatformException catch (error) {
         return ActionResult(
           message: error.message ?? 'Grant Camera permission (flashlight only) in Permissions first.',
+        );
+      }
+    }
+
+    final deviceControl = _matchDeviceControl(lower);
+    if (deviceControl != null) {
+      await _authorize(principal, ActionCapability.openAndroidSettings);
+      try {
+        final message = await _perform(
+          principal,
+          ActionCapability.openAndroidSettings,
+          () => _bridge.deviceControl(deviceControl),
+        );
+        return ActionResult(message: message);
+      } on PlatformException catch (error) {
+        return ActionResult(
+          message: error.message ?? 'Unable to apply that device control right now.',
         );
       }
     }
@@ -750,6 +772,60 @@ class ActionRouter {
       message:
           'No local command matched that sentence. Load a local GGUF model for open-ended questions, or explicitly tap Ask Gemini.',
     );
+  }
+
+  static String? _matchDeviceControl(String lower) {
+    final normalized = lower
+        .replaceAll(RegExp(r'[.,!?;:]+$'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (normalized.isEmpty) return null;
+    if (RegExp(
+      r'^(?:(?:turn|set)\s+(?:the\s+)?(?:volume|sound)\s+up|(?:volume|sound)\s+up|(?:increase|raise)\s+(?:the\s+)?(?:volume|sound(?:\s+level)?)|louder|awaaz\s+badhao|aawaj\s+vadhav|sound\s+thoda\s+tez\s+karo|speaker\s+aawaj\s+jast\s+kar|आवाज़\s+बढ़ाओ)$',
+    ).hasMatch(normalized)) {
+      return 'volume_up';
+    }
+    if (RegExp(
+      r'^(?:(?:turn|set)\s+(?:the\s+)?(?:volume|sound)\s+down|(?:volume|sound)\s+down|(?:decrease|lower|reduce)\s+(?:the\s+)?(?:volume|sound(?:\s+level)?)|quieter|softer|awaaz\s+kam\s+karo|volume\s+dheere\s+karo|aawaj\s+kami\s+kar|aawaj\s+halu\s+kar|आवाज़\s+कम\s+करो)$',
+    ).hasMatch(normalized)) {
+      return 'volume_down';
+    }
+    if (RegExp(
+      r'^(?:mute(?:\s+(?:the\s+)?(?:phone|media|audio|sound|volume))?|silence\s+(?:the\s+)?(?:phone|media|audio|sound)|put\s+audio\s+on\s+mute|phone\s+mute\s+karo|phone\s+silent\s+kar|awaaz\s+bilkul\s+band\s+karo)$',
+    ).hasMatch(normalized)) {
+      return 'mute';
+    }
+    if (RegExp(
+      r'^(?:pause(?:\s+(?:the\s+)?(?:music|song|track|audio|media|playback|current\s+playback))?|stop\s+(?:the\s+)?(?:music|song|track|playback)|gaana\s+roko|gaane\s+thambav|music\s+pause\s+kar\s+do|गाना\s+रोको)$',
+    ).hasMatch(normalized)) {
+      return 'media_pause';
+    }
+    if (RegExp(
+      r'^(?:resume(?:\s+(?:the\s+)?(?:music|song|track|audio|media|playback))?|unpause(?:\s+(?:the\s+)?(?:music|song|track|audio|media|playback))?|continue\s+playing|gaana\s+phir\s+chalu\s+karo|gaane\s+punha\s+suru\s+kar|music\s+resume\s+kar)$',
+    ).hasMatch(normalized)) {
+      return 'media_resume';
+    }
+    if (RegExp(
+      r'^(?:next\s+(?:song|track|music)|skip(?:\s+(?:this|the))?\s+(?:song|track)|skip\s+forward(?:\s+to\s+next\s+track)?|agla\s+gaana(?:\s+lagao)?|dusra\s+song\s+bajao|pudhe\s+gaane\s+lav)$',
+    ).hasMatch(normalized)) {
+      return 'media_next';
+    }
+    if (RegExp(
+      r'^(?:previous\s+(?:song|track|music)|last\s+(?:song|track)|go\s+back\s+to\s+(?:the\s+)?(?:last|previous)\s+(?:song|track)|replay\s+(?:the\s+)?previous\s+(?:song|track)|pichla\s+gaana(?:\s+lagao)?|pehle\s+wala\s+song\s+bajao|magchya\s+gaane\s+lav)$',
+    ).hasMatch(normalized)) {
+      return 'media_prev';
+    }
+    if (RegExp(
+      r'^(?:(?:turn|set)\s+(?:the\s+)?(?:screen\s+|display\s+)?brightness\s+up|(?:screen\s+|display\s+)?brightness\s+up|(?:increase|raise)\s+(?:the\s+)?(?:screen\s+|display\s+)?brightness|make\s+(?:the\s+)?screen\s+brighter|brighter|brightness\s+badhao|brightness\s+vadhav|roshni\s+thodi\s+tez\s+karo)$',
+    ).hasMatch(normalized)) {
+      return 'brightness_up';
+    }
+    if (RegExp(
+      r'^(?:(?:turn|set)\s+(?:the\s+)?(?:screen\s+|display\s+)?brightness\s+down|(?:screen\s+|display\s+)?brightness\s+down|(?:decrease|lower|reduce)\s+(?:the\s+)?(?:screen\s+|display\s+)?brightness|dim\s+(?:the\s+)?screen|darker|brightness\s+kam\s+karo|brightness\s+kami\s+kar|screen\s+halki\s+karo)$',
+    ).hasMatch(normalized)) {
+      return 'brightness_down';
+    }
+    return null;
   }
 
   /// Rewrites scrambled/colloquial English, Hinglish, and Marathi sentences
