@@ -501,12 +501,26 @@ class NoryxVoiceAssistantService {
   int _lastWakeHits = 0;
   int _quietFramesCount = 0;
   bool _kwsGatePaused = false;
+  bool _wakeSegActive = false;
+  int _wakeSegVoicedStreak = 0;
+  final List<double> _wakeSegBuffer = [];
+  DateTime? _wakeSegStartedAt;
+  DateTime? _wakeSegLastSpeechAt;
   double _lastRms = 0.0;
   Timer? _diagTimer;
   final List<double> _preRollBuffer = [];
   static const int _preRollMaxSamples = 4800; // ~300 ms at 16 kHz for one-breath "Hey Jarvis, ..."
-  static const double _kwsSilenceGateRms = 0.0022;
+  static const double _kwsSilenceGateRms = 0.0045;
   static const int _kwsSilenceFramesBeforePause = 8; // 800 ms quiet before skipping neural KWS
+  static const int _wakeSegSilenceMs = 650;
+  static const int _wakeSegMaxMs = 5500;
+  static const int _wakeSegMinSamples = 6400; // 400 ms min utterance for Whisper wake check
+  static const int _wakeSegMaxSamples = _sampleRate * 6;
+
+  static final RegExp _jarvisWakeRegex = RegExp(
+    r'\b(?:jarvis|jervis|jarwis|charvis|jarves|jarvas|jarvish|jarviz|darvis|garvis|marvis|tarvis|harvis|javis|jar\s+is|jar\s+this|noryx|norix)\b',
+    caseSensitive: false,
+  );
 
   static const int _sampleRate = 16000;
   static const int _maxCmdSamples = _sampleRate * 8;
@@ -581,6 +595,21 @@ class NoryxVoiceAssistantService {
       r'^(?:(?:close|shut\s*down|shutdown|stop|exit|quit|turn\s+off|kill|sleep)\s+(?:yourself|jarvis|noryx|(?:the\s+)?(?:agent|assistant|app|application|mic|microphone|listening))|'
       r'stop\s+listening|disarm|go\s+offline|go\s+to\s+sleep|bye\s+jarvis|bye\s+noryx|good\s*bye\s+jarvis)$',
     ).hasMatch(lower);
+  }
+
+  /// True if Whisper transcript contains "Jarvis" (or common accent variants).
+  @visibleForTesting
+  static bool hasJarvisWakePhrase(String rawTranscript) =>
+      _jarvisWakeRegex.hasMatch(rawTranscript.trim());
+
+  /// Extracts any command spoken after "Hey Jarvis" in the same breath.
+  @visibleForTesting
+  static String stripWakePrefixForCommand(String rawTranscript) {
+    final trimmed = rawTranscript.trim();
+    final match = _jarvisWakeRegex.firstMatch(trimmed);
+    if (match == null) return '';
+    final after = trimmed.substring(match.end).replaceFirst(RegExp(r'^[,.:;!?-\s]+'), '');
+    return ActionRouter.normalizeSpokenCommand(after);
   }
 
   Future<void> loadKwsSensitivity() async {
@@ -829,6 +858,9 @@ class NoryxVoiceAssistantService {
     _lastWakeHits = 0;
     _quietFramesCount = 0;
     _kwsGatePaused = false;
+    _wakeSegActive = false;
+    _wakeSegVoicedStreak = 0;
+    _wakeSegBuffer.clear();
     _lastRms = 0.0;
     _ambientRmsEma = 0.0;
     _overflowTimestamps.clear();
@@ -1135,6 +1167,9 @@ class NoryxVoiceAssistantService {
       await _onWakeDetected(fromAssistant ? 'ASSISTANT_TRIGGER' : 'PUSH_TO_TALK');
       return;
     }
+    _wakeSegActive = false;
+    _wakeSegVoicedStreak = 0;
+    _wakeSegBuffer.clear();
     _processingTurn = true;
     _turnStartedInBg = appInBackground;
     final gen = ++_turnGeneration;
@@ -1190,6 +1225,9 @@ class NoryxVoiceAssistantService {
     if (!permitted) {
       return (transcript: '', reply: lastReply.value, callPrompt: null);
     }
+    _wakeSegActive = false;
+    _wakeSegVoicedStreak = 0;
+    _wakeSegBuffer.clear();
     _processingTurn = true;
     isCapturingPtt.value = true;
     lastTranscript.value = '';
@@ -1430,6 +1468,55 @@ class NoryxVoiceAssistantService {
     } else {
       _framesDroppedBusy++;
     }
+
+    // Stage 2 (reliable real-mic backup): capture voiced segments using the
+    // real measured noise floor and verify "Hey Jarvis" via Whisper Distil-Small EN
+    // whenever the tiny 5 MB KWS misses a real accent/room mic utterance.
+    if (!_processingTurn && !_capturingCommand) {
+      final now = DateTime.now();
+      final wakeSegTh = math.max(0.022, _ambientRmsEma * 2.3).clamp(0.022, 0.065);
+      if (!_wakeSegActive) {
+        if (rms >= wakeSegTh) {
+          _wakeSegVoicedStreak++;
+          if (_wakeSegVoicedStreak >= 2) {
+            _wakeSegActive = true;
+            _wakeSegVoicedStreak = 0;
+            _wakeSegBuffer
+              ..clear()
+              ..addAll(_preRollBuffer)
+              ..addAll(samples);
+            _wakeSegStartedAt = now;
+            _wakeSegLastSpeechAt = now;
+          }
+        } else {
+          _wakeSegVoicedStreak = 0;
+        }
+      } else {
+        _wakeSegBuffer.addAll(samples);
+        if (rms >= wakeSegTh * 0.7) {
+          _wakeSegLastSpeechAt = now;
+        }
+        final segElapsed = _wakeSegStartedAt == null
+            ? 0
+            : now.difference(_wakeSegStartedAt!).inMilliseconds;
+        final segSilence = _wakeSegLastSpeechAt == null
+            ? 0
+            : now.difference(_wakeSegLastSpeechAt!).inMilliseconds;
+        if (_wakeSegBuffer.length >= _wakeSegMaxSamples ||
+            segElapsed >= _wakeSegMaxMs ||
+            segSilence >= _wakeSegSilenceMs) {
+          _wakeSegActive = false;
+          _wakeSegVoicedStreak = 0;
+          final segSamples = _wakeSegBuffer.length >= _wakeSegMinSamples
+              ? Float32List.fromList(_wakeSegBuffer)
+              : null;
+          _wakeSegBuffer.clear();
+          if (segSamples != null) {
+            unawaited(_verifyWakeSegmentWithWhisper(segSamples));
+          }
+        }
+      }
+    }
     if (_armedFrameCount == 1 && isArmed.value && !_processingTurn) {
       statusText.value = 'Armed · say "Hey Jarvis"';
     }
@@ -1455,6 +1542,9 @@ class NoryxVoiceAssistantService {
       ));
       return;
     }
+    _wakeSegActive = false;
+    _wakeSegVoicedStreak = 0;
+    _wakeSegBuffer.clear();
     _processingTurn = true;
     final inBg = appInBackground;
     final isHomeInline = isHomeInlineActive;
@@ -1548,10 +1638,84 @@ class NoryxVoiceAssistantService {
     }
   }
 
+  Future<void> _verifyWakeSegmentWithWhisper(Float32List audio16k) async {
+    if (_processingTurn || _capturingCommand || !isArmed.value) {
+      audio16k.fillRange(0, audio16k.length, 0);
+      return;
+    }
+    _processingTurn = true;
+    final inBg = appInBackground;
+    final gen = ++_turnGeneration;
+    final sw = Stopwatch()..start();
+    try {
+      final asrFiles = await _findAsrModel();
+      if (asrFiles == null || gen != _turnGeneration || !isArmed.value) return;
+      final vadPath = await _findVadModelPath();
+      final trimmed = _trimCommandAudio(audio16k);
+      if (trimmed.length < _sampleRate ~/ 4) return;
+      final raw = await _whisper.transcribe(
+        descriptor: asrFiles,
+        languageHint: asrLanguageHint.value,
+        vadPath: vadPath,
+        samples: trimmed,
+      );
+      sw.stop();
+      if (gen != _turnGeneration || !isArmed.value) return;
+      final matched = hasJarvisWakePhrase(raw);
+      unawaited(_bridge.logVoiceDiag('wake_check matched=$matched ms=${sw.elapsedMilliseconds} bg=$inBg'));
+      if (!matched) {
+        if (inBg) {
+          await _whisper.unload();
+        }
+        return;
+      }
+      _lastWakeHits++;
+      final cmdPart = stripWakePrefixForCommand(raw);
+      if (cmdPart.isEmpty) {
+        if (inBg) {
+          await _whisper.unload();
+        }
+        _processingTurn = false;
+        await _onWakeDetected('WHISPER_JARVIS');
+        return;
+      }
+      // One-breath "Hey Jarvis, open WhatsApp": execute immediately!
+      _turnStartedInBg = inBg;
+      await _presentWakeUi(
+        inBg: inBg,
+        isHomeInline: isHomeInlineActive,
+        turnGen: gen,
+      );
+      await _processCommandAudio(
+        audio16k,
+        isExplicitPtt: false,
+        turnGen: gen,
+        precomputedTranscript: cmdPart,
+      );
+      return;
+    } catch (e) {
+      unawaited(_bridge.logVoiceDiag('wake_check err=${e.runtimeType}'));
+      if (inBg) {
+        try { await _whisper.unload(); } catch (_) {}
+      }
+    } finally {
+      if (gen == _turnGeneration && !_capturingCommand && !_awaitingCallReply) {
+        _turnStartedInBg = false;
+        _processingTurn = false;
+        if (isArmed.value) {
+          holoState.value = AssistantHoloState.listening;
+          statusText.value = 'Armed · say "Hey Jarvis"';
+        }
+      }
+      audio16k.fillRange(0, audio16k.length, 0);
+    }
+  }
+
   Future<void> _processCommandAudio(
     Float32List audio16k, {
     bool isExplicitPtt = false,
     int? turnGen,
+    String? precomputedTranscript,
   }) async {
     final gen = turnGen ?? _turnGeneration;
     final inBg = _turnStartedInBg || appInBackground;
@@ -1562,6 +1726,7 @@ class NoryxVoiceAssistantService {
         speakReply: true,
         isExplicitPtt: isExplicitPtt,
         turnGen: gen,
+        precomputedTranscript: precomputedTranscript,
       );
       if (gen != _turnGeneration) return;
       cancelledSilently = outcome.transcript.isEmpty && outcome.reply.isEmpty;
@@ -1719,6 +1884,7 @@ class NoryxVoiceAssistantService {
     required bool speakReply,
     bool isExplicitPtt = false,
     int? turnGen,
+    String? precomputedTranscript,
   }) async {
     final gen = turnGen ?? _turnGeneration;
     final inBg = _turnStartedInBg || appInBackground;
@@ -1787,7 +1953,9 @@ class NoryxVoiceAssistantService {
     }
 
     Future<String>? asrFuture;
-    if (asrFiles != null) {
+    if (precomputedTranscript != null) {
+      asrFuture = Future<String>.value(precomputedTranscript);
+    } else if (asrFiles != null) {
       final vadPath = await _findVadModelPath();
       final sw = Stopwatch()..start();
       asrFuture = _whisper
@@ -1805,6 +1973,9 @@ class NoryxVoiceAssistantService {
 
     if (ownerFuture != null) {
       final check = await ownerFuture;
+      unawaited(_bridge.logVoiceDiag(
+        'owner_verify accepted=${check.accepted} score=${check.score.toStringAsFixed(3)} th=${check.threshold.toStringAsFixed(2)} voiced=${check.voicedSeconds.toStringAsFixed(2)}s ms=$spkMs',
+      ));
       if (!check.accepted) {
         // Wait briefly for in-flight decode cleanup without using its output.
         if (asrFuture != null) {
@@ -2400,6 +2571,9 @@ class NoryxVoiceAssistantService {
     _armedFrameCount = 0;
     _overflowTimestamps.clear();
     pendingCall.value = null;
+    _wakeSegActive = false;
+    _wakeSegVoicedStreak = 0;
+    _wakeSegBuffer.clear();
     _cmdBuffer.clear();
     _preRollBuffer.clear();
     audioEnergy.value = 0.0;
