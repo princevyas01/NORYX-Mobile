@@ -84,7 +84,7 @@ class _WarmTtsWorker {
   Completer<({Uint8List pcm16, int sampleRate})>? _pendingSynth;
   String? _loadedKey;
   Timer? _idleTimer;
-  static const Duration _idleUnloadAfter = Duration(seconds: 60);
+  static const Duration _idleUnloadAfter = Duration(seconds: 180);
 
   bool get isLoaded => _isolate != null && _commands != null;
 
@@ -232,7 +232,7 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
               dataDir: dataDir,
               lexicon: args['lexicon']! as String,
             ),
-            numThreads: 2,
+            numThreads: 3,
             provider: 'cpu',
           )
         : sherpa.OfflineTtsModelConfig(
@@ -242,7 +242,7 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
               dataDir: dataDir,
               lexicon: args['lexicon']! as String,
             ),
-            numThreads: 2,
+            numThreads: 3,
             provider: 'cpu',
           );
     tts = sherpa.OfflineTts(sherpa.OfflineTtsConfig(model: modelConfig));
@@ -282,14 +282,13 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
 
 /// Real offline English TTS service for NORYX Mobile.
 ///
-/// Default (Fast Offline Device Voice): strictly offline Android `TextToSpeech`
-/// (`!isNetworkConnectionRequired` voices ONLY — never cloud/network voices) so
-/// replies begin in ~0.15-0.3s without CPU heat from neural synthesis.
+/// Primary (default): warm sherpa-onnx 2.0.4 **Kokoro v1.0 INT8** (`af_heart`,
+/// sid=3, speed=1.08, `espeak-ng-data` + pack `lexicon-us-en.txt`) with 3 CPU
+/// threads, tight sentence-chunked overlapped synthesis/playback, and 180s idle
+/// unload so follow-up replies sound natural and start quickly.
 ///
-/// Optional Studio mode / fallback: warm sherpa-onnx 2.0.4 **Kokoro v1.0 INT8**
-/// (`af_heart`, sid=3, speed=1.08, `espeak-ng-data` + pack `lexicon-us-en.txt`)
-/// with 2 CPU threads, sentence-chunked overlapped synthesis/playback, tightened
-/// timeouts, and 60s idle unload.
+/// Opt-in fast mode / fallback: strictly offline Android `TextToSpeech`
+/// (`!isNetworkConnectionRequired` voices ONLY — never cloud/network voices).
 class NoryxTtsService {
   NoryxTtsService._();
   static final instance = NoryxTtsService._();
@@ -303,7 +302,7 @@ class NoryxTtsService {
   final _WarmTtsWorker _worker = _WarmTtsWorker();
   final ValueNotifier<bool> voiceRepliesEnabled = ValueNotifier<bool>(true);
   final ValueNotifier<bool> useOfflineDeviceFallback = ValueNotifier<bool>(true);
-  final ValueNotifier<bool> fastDeviceTts = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> fastDeviceTts = ValueNotifier<bool>(false);
   final ValueNotifier<int> kokoroSpeakerId = ValueNotifier<int>(defaultKokoroSpeakerId);
   final ValueNotifier<int> lastSynthMs = ValueNotifier<int>(0);
   final ValueNotifier<String> activeEngineLabel = ValueNotifier<String>('Ready (offline)');
@@ -329,7 +328,7 @@ class NoryxTtsService {
     try {
       fastDeviceTts.value = await LocalRuntimePreferences.instance.readFastDeviceTts();
     } catch (_) {
-      fastDeviceTts.value = true;
+      fastDeviceTts.value = false;
     }
   }
 
@@ -449,8 +448,8 @@ class NoryxTtsService {
   @visibleForTesting
   static List<String> splitIntoSpeechChunks(
     String cleaned, {
-    int maxChunkChars = 150,
-    int minChunkChars = 28,
+    int maxChunkChars = 90,
+    int minChunkChars = 16,
   }) {
     final text = cleaned.trim();
     if (text.isEmpty) return const [];
