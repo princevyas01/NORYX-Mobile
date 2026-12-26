@@ -227,7 +227,7 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
           mergedDecoder: args['decoder']! as String,
         ),
         tokens: tokens,
-        numThreads: 4,
+        numThreads: 2,
         provider: 'cpu',
       );
     } else if (kind == 'sensevoice') {
@@ -239,7 +239,7 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
         ),
         tokens: tokens,
         modelType: 'sense_voice',
-        numThreads: 4,
+        numThreads: 2,
         provider: 'cpu',
       );
     } else {
@@ -252,7 +252,7 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
         ),
         tokens: tokens,
         modelType: 'whisper',
-        numThreads: 4,
+        numThreads: 2,
         provider: 'cpu',
       );
     }
@@ -264,9 +264,9 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
           config: sherpa.VadModelConfig(
             sileroVad: sherpa.SileroVadModelConfig(
               model: vadPath,
-              threshold: 0.45,
-              minSilenceDuration: 0.35,
-              minSpeechDuration: 0.15,
+              threshold: 0.32,
+              minSilenceDuration: 0.55,
+              minSpeechDuration: 0.10,
               windowSize: 512,
               maxSpeechDuration: 8.0,
             ),
@@ -311,8 +311,10 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
               totalLen += seg.samples.length;
             }
           }
-          if (segments.isNotEmpty && totalLen >= 2400) {
-            const pad = 1600; // 100 ms soft margin
+          if (segments.isNotEmpty &&
+              totalLen >= 2400 &&
+              (rawSamples.length > 64000 || totalLen >= (rawSamples.length * 0.55))) {
+            const pad = 3200; // 200 ms soft margin
             final merged = Float32List(totalLen + pad * 2);
             var cursor = pad;
             for (final s in segments) {
@@ -393,6 +395,7 @@ class NoryxVoiceAssistantService {
       ValueNotifier<String>('Stopped · microphone off');
   final ValueNotifier<String> lastTranscript = ValueNotifier<String>('');
   final ValueNotifier<String> lastReply = ValueNotifier<String>('');
+  final ValueNotifier<String> lastPerfSummary = ValueNotifier<String>('');
   final ValueNotifier<PendingVoiceCall?> pendingCall = ValueNotifier<PendingVoiceCall?>(null);
 
   /// When true, unverified speakers are rejected whenever an owner profile is enrolled.
@@ -418,11 +421,24 @@ class NoryxVoiceAssistantService {
   int _armedFrameCount = 0;
 
   static const int _sampleRate = 16000;
-  static const int _maxCmdSamples = _sampleRate * 5;
-  static const double _speechRmsThreshold = 0.011;
-  static const int _endpointMinSpeechMs = 650;
-  static const int _endpointSilenceMs = 520;
-  static const int _callConfirmSilenceMs = 420;
+  static const int _maxCmdSamples = _sampleRate * 8;
+  static const double _speechRmsThreshold = 0.007;
+  static const int _endpointMinSpeechMs = 500;
+  static const int _endpointSilenceMs = 900;
+  static const int _callConfirmSilenceMs = 650;
+
+  @visibleForTesting
+  static const int debugMaxCmdSamples = _maxCmdSamples;
+  @visibleForTesting
+  static const double debugSpeechRmsThreshold = _speechRmsThreshold;
+  @visibleForTesting
+  static const int debugEndpointMinSpeechMs = _endpointMinSpeechMs;
+  @visibleForTesting
+  static const int debugEndpointSilenceMs = _endpointSilenceMs;
+  @visibleForTesting
+  static const int debugCallConfirmSilenceMs = _callConfirmSilenceMs;
+  @visibleForTesting
+  static Float32List trimCommandAudioForTest(Float32List audio) => _trimCommandAudio(audio);
 
   /// Arms continuous user-visible foreground listening for "Hey NORYX".
   Future<void> armWakeAssistant() async {
@@ -665,12 +681,13 @@ class NoryxVoiceAssistantService {
     _processingTurn = true;
     lastTranscript.value = '';
     lastReply.value = '';
+    lastPerfSummary.value = '';
     overlayOpen.value = true;
     holoState.value = AssistantHoloState.capturingCommand;
     statusText.value = 'Listening… speak your command';
     try {
       final audio = await captureSingleUtterance(
-        duration: const Duration(seconds: 5),
+        duration: const Duration(seconds: 8),
         stopOnSilence: true,
       );
       await _processCommandAudio(audio);
@@ -694,7 +711,7 @@ class NoryxVoiceAssistantService {
     statusText.value = 'Listening… speak now';
     try {
       final audio = await captureSingleUtterance(
-        duration: const Duration(seconds: 5),
+        duration: const Duration(seconds: 8),
         stopOnSilence: true,
       );
       final outcome = await _evaluateCommandAudio(audio, speakReply: true);
@@ -793,7 +810,7 @@ class NoryxVoiceAssistantService {
       }
       final elapsed = _cmdStartedAt == null ? Duration.zero : now.difference(_cmdStartedAt!);
       final silenceFor = _lastSpeechAt == null ? Duration.zero : now.difference(_lastSpeechAt!);
-      final maxMs = _awaitingCallReply ? 3800 : 5000;
+      final maxMs = _awaitingCallReply ? 4500 : 8000;
       final silenceLimitMs = _awaitingCallReply ? _callConfirmSilenceMs : _endpointSilenceMs;
       if (_cmdBuffer.length >= _maxCmdSamples ||
           elapsed.inMilliseconds >= maxMs ||
@@ -843,6 +860,7 @@ class NoryxVoiceAssistantService {
     _processingTurn = true;
     lastTranscript.value = '';
     lastReply.value = '';
+    lastPerfSummary.value = '';
     pendingCall.value = null;
     _awaitingCallReply = false;
     holoState.value = AssistantHoloState.wakeDetected;
@@ -1060,7 +1078,18 @@ class NoryxVoiceAssistantService {
       const msg = 'Sorry, I didn’t catch that.';
       statusText.value = msg;
       lastReply.value = msg;
-      if (speakReply) await _speakGuarded(msg);
+      var emptyTtsMs = 0;
+      if (speakReply) {
+        final ttsSw = Stopwatch()..start();
+        await _speakGuarded(msg);
+        emptyTtsMs = ttsSw.elapsedMilliseconds;
+      }
+      _recordPerfSummary(
+        asrMs: asrMs,
+        llmTotalMs: 0,
+        ttsMs: emptyTtsMs,
+        speakReply: speakReply,
+      );
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
@@ -1089,7 +1118,18 @@ class NoryxVoiceAssistantService {
       lastReply.value = routed.message;
       holoState.value = AssistantHoloState.speaking;
       statusText.value = routed.message;
-      if (speakReply) await _speakGuarded(routed.message);
+      if (speakReply) {
+        final ttsSw = Stopwatch()..start();
+        await _speakGuarded(routed.message);
+        firstTtsMs = ttsSw.elapsedMilliseconds;
+      }
+      turnWatch.stop();
+      _recordPerfSummary(
+        asrMs: asrMs,
+        llmTotalMs: 0,
+        ttsMs: firstTtsMs >= 0 ? firstTtsMs : _tts.lastSynthMs.value,
+        speakReply: speakReply,
+      );
       return (transcript: rawTranscript.trim(), reply: routed.message, callPrompt: prompt);
     }
 
@@ -1113,7 +1153,11 @@ class NoryxVoiceAssistantService {
         lastReply.value = reply;
         holoState.value = AssistantHoloState.speaking;
         statusText.value = reply;
-        if (speakReply) await _speakGuarded(reply);
+        if (speakReply) {
+          final ttsSw = Stopwatch()..start();
+          await _speakGuarded(reply);
+          firstTtsMs = ttsSw.elapsedMilliseconds;
+        }
       } else {
         holoState.value = AssistantHoloState.interpretingCommand;
         statusText.value = 'Thinking locally…';
@@ -1175,6 +1219,12 @@ class NoryxVoiceAssistantService {
               firstTtsMs = ttsSw.elapsedMilliseconds;
             }
             turnWatch.stop();
+            _recordPerfSummary(
+              asrMs: asrMs,
+              llmTotalMs: llmTotalMs,
+              ttsMs: firstTtsMs >= 0 ? firstTtsMs : _tts.lastSynthMs.value,
+              speakReply: speakReply,
+            );
             debugPrint(
               'NORYX-PERF asr=${asrMs}ms spk=${spkMs}ms router=${routerMs}ms '
               'llm_ttft=${llmTtftMs}ms llm_total=${llmTotalMs}ms tts_first=${firstTtsMs}ms '
@@ -1252,6 +1302,12 @@ class NoryxVoiceAssistantService {
     }
 
     turnWatch.stop();
+    _recordPerfSummary(
+      asrMs: asrMs,
+      llmTotalMs: llmTotalMs,
+      ttsMs: firstTtsMs >= 0 ? firstTtsMs : _tts.lastSynthMs.value,
+      speakReply: speakReply,
+    );
     debugPrint(
       'NORYX-PERF asr=${asrMs}ms spk=${spkMs}ms router=${routerMs}ms '
       'llm_ttft=${llmTtftMs}ms llm_total=${llmTotalMs}ms tts_first=${firstTtsMs}ms '
@@ -1260,12 +1316,30 @@ class NoryxVoiceAssistantService {
     return (transcript: rawTranscript.trim(), reply: reply, callPrompt: null);
   }
 
-  /// Gentle silence trim keeping a 160 ms head/tail pad so short words like
-  /// "call mummy" or "yes" are never clipped before Whisper decoding.
+  /// Publishes a non-PII single-line latency summary for the wake overlay UI.
+  void _recordPerfSummary({
+    required int asrMs,
+    required int llmTotalMs,
+    required int ttsMs,
+    required bool speakReply,
+  }) {
+    final parts = <String>[];
+    if (asrMs > 0) parts.add('ASR ${asrMs}ms');
+    if (llmTotalMs > 0) parts.add('LLM ${llmTotalMs}ms');
+    if (speakReply) {
+      parts.add('TTS ${ttsMs}ms');
+      final engine = _tts.activeEngineLabel.value.trim();
+      if (engine.isNotEmpty) parts.add(engine);
+    }
+    lastPerfSummary.value = parts.join(' · ');
+  }
+
+  /// Gentle silence trim keeping a 250 ms head/tail pad so short words like
+  /// "call mummy" or "yes" are never clipped before ASR decoding.
   static Float32List _trimCommandAudio(Float32List audio) {
-    final core = OwnerVoiceService.energyTrim(audio, frame: 320, rmsFloor: 0.008);
+    final core = OwnerVoiceService.energyTrim(audio, frame: 320, rmsFloor: 0.004);
     if (core.isEmpty) return audio;
-    const pad = 2560; // 160 ms at 16 kHz
+    const pad = 4000; // 250 ms at 16 kHz
     final out = Float32List(core.length + pad * 2);
     out.setRange(pad, pad + core.length, core);
     return out;
