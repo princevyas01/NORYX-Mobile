@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 
@@ -32,6 +34,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _hasMissingRuntimePerms = false;
   bool _requestingAllPerms = false;
   bool _promptedBgOnArm = false;
+  Timer? _micDiagTimer;
+  final ValueNotifier<VoiceDiagCounters?> _nativeDiag =
+      ValueNotifier<VoiceDiagCounters?>(null);
 
   @override
   void initState() {
@@ -39,12 +44,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _load();
     _checkBackgroundReadiness();
+    unawaited(_pollMicDiag());
+    _micDiagTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      unawaited(_pollMicDiag());
+    });
   }
 
   @override
   void dispose() {
+    _micDiagTimer?.cancel();
+    _nativeDiag.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  Future<void> _pollMicDiag() async {
+    final counters = await AndroidBridge().getVoiceDiagCounters();
+    if (!mounted) return;
+    _nativeDiag.value = counters;
   }
 
   @override
@@ -441,6 +458,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ],
         ),
         const SizedBox(height: 24),
+        const Text('MIC STATUS', style: TextStyle(fontSize: 11, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.5)),
+        const SizedBox(height: 10),
+        _MicStatusCard(
+          nativeDiag: _nativeDiag,
+          dartDiag: voice.diagSnapshot,
+        ),
+        const SizedBox(height: 24),
         const Text('DEVICE TELEMETRY', style: TextStyle(fontSize: 11, color: NoryxTheme.muted, fontWeight: FontWeight.w700, letterSpacing: 1.5)),
         const SizedBox(height: 10),
         if (_loading) const LinearProgressIndicator(minHeight: 2),
@@ -489,6 +513,55 @@ class _MetricCard extends StatelessWidget {
   final IconData icon;
   @override
   Widget build(BuildContext context) => SizedBox(width: (MediaQuery.sizeOf(context).width - 50) / 2, child: Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Icon(icon, color: NoryxTheme.cyan, size: 18), const SizedBox(height: 12), Text(label, style: const TextStyle(fontSize: 9, color: NoryxTheme.muted, letterSpacing: 1)), const SizedBox(height: 5), Text(value, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13), maxLines: 2, overflow: TextOverflow.ellipsis)]))));
+}
+
+class _MicStatusCard extends StatelessWidget {
+  const _MicStatusCard({required this.nativeDiag, required this.dartDiag});
+  final ValueNotifier<VoiceDiagCounters?> nativeDiag;
+  final ValueNotifier<VoiceDiagSnapshot> dartDiag;
+
+  @override
+  Widget build(BuildContext context) => Card(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: ValueListenableBuilder<VoiceDiagCounters?>(
+            valueListenable: nativeDiag,
+            builder: (_, n, _) => ValueListenableBuilder<VoiceDiagSnapshot>(
+              valueListenable: dartDiag,
+              builder: (_, d, _) {
+                final lines = <String>[
+                  if (n == null)
+                    'Native: unavailable'
+                  else ...[
+                    'Native: frames=${n.framesRead} rms=${n.rms.toStringAsFixed(4)} peak=${n.peak.toStringAsFixed(4)} zero=${n.zeroFrames}',
+                    'Source: ${n.audioSource} · silenced=${n.isClientSilenced ?? "n/a"} · resumed=${n.activityResumed}',
+                    'Drops: overflow=${n.overflowCount} noSink=${n.droppedNoSink}',
+                  ],
+                  'Dart: recv=${d.framesReceived} fed=${d.framesFedToKws} dropBusy=${d.framesDroppedBusy} proc=${d.framesProcessedByKws} hits=${d.wakeHits}',
+                  'State: lifecycle=${d.lifecycleState} armed=${d.armed} cmd=${d.capturingCmd} turn=${d.processingTurn}',
+                ];
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final line in lines)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 3),
+                        child: Text(
+                          line,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            color: NoryxTheme.inkSecondary,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
 }
 
 class _CommandChip extends StatelessWidget {
