@@ -41,12 +41,20 @@ class VoiceCaptureService : Service() {
     companion object {
         const val ACTION_START = "com.noryx.mobile.voice.START"
         const val ACTION_STOP = "com.noryx.mobile.voice.STOP"
+        const val ACTION_UPDATE_OVERLAY = "com.noryx.mobile.voice.UPDATE_OVERLAY"
         const val EXTRA_CAPTURE_ID = "com.noryx.mobile.voice.CAPTURE_ID"
+        const val EXTRA_OVERLAY_STATE = "com.noryx.mobile.voice.OVERLAY_STATE"
+        const val EXTRA_OVERLAY_TEXT = "com.noryx.mobile.voice.OVERLAY_TEXT"
+        const val EXTRA_OVERLAY_AUTO_HIDE_MS = "com.noryx.mobile.voice.OVERLAY_AUTO_HIDE_MS"
         private const val DIAG_TAG = "NORYX-VOICE"
         private const val DIAG_SUMMARY_INTERVAL_MS = 2_000L
         private const val AUDIO_SOURCE_NAME = "VOICE_RECOGNITION"
+        private const val VOICE_PREFS_NAME = "noryx_voice_prefs"
+        private const val PREF_ARMED_BY_USER = "armed_by_user"
         private const val CHANNEL_ID = "noryx_voice_capture"
+        private const val REARM_CHANNEL_ID = "noryx_rearm_alerts"
         private const val NOTIFICATION_ID = 6301
+        private const val REARM_NOTIFICATION_ID = 6405
         private const val SAMPLE_RATE = 16_000
         private const val SAMPLES_PER_FRAME = 1_600 // 100 ms
         private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
@@ -225,6 +233,73 @@ class VoiceCaptureService : Service() {
             if (completed != null) publishReaderExit(completed)
         }
 
+        fun setArmedPref(context: Context, armed: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(VOICE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_ARMED_BY_USER, armed)
+                .apply()
+            Log.i(DIAG_TAG, "armed_pref updated armed_by_user=$armed")
+        }
+
+        fun getArmedPref(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(VOICE_PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(PREF_ARMED_BY_USER, false)
+
+        fun showOrUpdateOverlay(
+            context: Context,
+            state: String,
+            text: String,
+            autoHideMs: Long? = null,
+        ): Boolean = WakeOverlayController.get(context.applicationContext).showOrUpdate(state, text, autoHideMs)
+
+        fun hideOverlay(context: Context) {
+            WakeOverlayController.get(context.applicationContext).hide()
+        }
+
+        fun showRearmNotification(context: Context, reason: String) {
+            val appContext = context.applicationContext
+            val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    REARM_CHANNEL_ID,
+                    "NORYX re-arm alerts",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Alerts when voice activation stopped unexpectedly."
+                    setShowBadge(true)
+                }
+                manager.createNotificationChannel(channel)
+            }
+            val openIntent = Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPending = PendingIntent.getActivity(
+                appContext,
+                6406,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val cleanReason = reason.replace('\r', ' ').replace('\n', ' ').trim().take(120)
+                .ifEmpty { "Microphone capture stopped unexpectedly." }
+            val notification = NotificationCompat.Builder(appContext, REARM_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_noryx)
+                .setContentTitle("NORYX stopped — Tap to re-arm")
+                .setContentText(cleanReason)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .build()
+            runCatching { manager.notify(REARM_NOTIFICATION_ID, notification) }
+            Log.i(DIAG_TAG, "rearm notification posted id=$REARM_NOTIFICATION_ID")
+        }
+
+        fun cancelRearmNotification(context: Context) {
+            val manager = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching { manager.cancel(REARM_NOTIFICATION_ID) }
+        }
+
         fun hasActiveCapture(): Boolean = synchronized(processReaderLock) {
             processReaderReservation?.thread?.isAlive == true
         }
@@ -345,6 +420,7 @@ class VoiceCaptureService : Service() {
     @Volatile private var captureId: String? = null
     @Volatile private var suppressStoppedAcknowledgement = false
     @Volatile private var stopServiceAfterReaderExitRequested = false
+    @Volatile private var explicitUserStopRequested = false
 
     private fun emitCaptureEvent(event: Map<String, Any>, eventCaptureId: String? = captureId) {
         if (event["type"] == "error") {
@@ -431,6 +507,16 @@ class VoiceCaptureService : Service() {
             ACTION_STOP -> {
                 requestUserStop()
             }
+            ACTION_UPDATE_OVERLAY -> {
+                val state = intent.getStringExtra(EXTRA_OVERLAY_STATE)?.trim().orEmpty().ifEmpty { "listening" }
+                val text = intent.getStringExtra(EXTRA_OVERLAY_TEXT).orEmpty()
+                val autoHideMs = if (intent.hasExtra(EXTRA_OVERLAY_AUTO_HIDE_MS)) {
+                    intent.getLongExtra(EXTRA_OVERLAY_AUTO_HIDE_MS, 15_000L)
+                } else {
+                    null
+                }
+                showOrUpdateOverlay(this, state, text, autoHideMs)
+            }
             else -> {
                 stopCapture()
                 stopSelf(startId)
@@ -446,6 +532,7 @@ class VoiceCaptureService : Service() {
      * off-main AudioRecord.stop() dispatch.
      */
     private fun requestUserStop() {
+        explicitUserStopRequested = true
         stopServiceAfterReaderExitRequested = true
         updateStoppingNotification()
         stopCapture()
@@ -556,8 +643,10 @@ class VoiceCaptureService : Service() {
         }
 
         running = true
+        explicitUserStopRequested = false
         sequence = 0L
         captureThread = worker
+        cancelRearmNotification(this)
         synchronized(recorderLock) {
             recorderFinalizing = false
             recorderStopCompletion = null
@@ -587,6 +676,7 @@ class VoiceCaptureService : Service() {
     private fun captureWorkerLoop() {
         var audioRecord: AudioRecord? = null
         var stopServiceAfterExit = false
+        var unexpectedStopCode: String? = null
         val workerThread = Thread.currentThread()
         try {
             if (!running) return
@@ -682,6 +772,7 @@ class VoiceCaptureService : Service() {
             var windowPeak = 0.0
             var windowZeroFrames = 0L
             var haveFirstReading = false
+            var lastSilencedState: Boolean? = null
             while (running) {
                 val count = try {
                     created.read(shorts, 0, shorts.size, AudioRecord.READ_BLOCKING)
@@ -738,6 +829,10 @@ class VoiceCaptureService : Service() {
                     } else {
                         null
                     }
+                    if (silenced != lastSilencedState) {
+                        Log.i(DIAG_TAG, "silenced transition $lastSilencedState -> $silenced framesRead=${diagFramesRead.get()}")
+                        lastSilencedState = silenced
+                    }
                     diagRmsBits.set(java.lang.Double.doubleToRawLongBits(windowRms))
                     diagPeakBits.set(java.lang.Double.doubleToRawLongBits(windowPeak))
                     diagIsClientSilenced.set(silenced)
@@ -764,6 +859,7 @@ class VoiceCaptureService : Service() {
         } catch (error: Exception) {
             if (running) {
                 val code = (error as? AudioCaptureFailure)?.eventCode ?: "AUDIO_CAPTURE_FAILED"
+                unexpectedStopCode = code
                 emitCaptureEvent(mapOf(
                     "type" to "error",
                     "code" to code,
@@ -779,7 +875,11 @@ class VoiceCaptureService : Service() {
             // the reader owner has completed its release/exit sequence.
             if (running) {
                 stopServiceAfterExit = true
+                if (unexpectedStopCode == null) unexpectedStopCode = "AUDIO_CAPTURE_TERMINATED"
                 running = false
+            }
+            if (stopServiceAfterExit && !explicitUserStopRequested && getArmedPref(this)) {
+                showRearmNotification(this, "Capture stopped (${unexpectedStopCode ?: "unexpected"}). Tap to re-arm.")
             }
             try {
                 // If an off-main stop worker was successfully dispatched, wait
@@ -1019,6 +1119,7 @@ class VoiceCaptureService : Service() {
 
     override fun onDestroy() {
         stopCapture()
+        hideOverlay(this)
         if (captureThread?.isAlive != true) {
             releaseCaptureWakeLock()
         }
