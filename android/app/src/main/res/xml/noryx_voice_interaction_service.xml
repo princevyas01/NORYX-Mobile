@@ -1,0 +1,5 @@
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.noryx.mobile.NoryxVoiceInteractionSessionService"
+    android:recognitionService="com.noryx.mobile.NoryxRecognitionService"
+    android:settingsActivity="com.noryx.mobile.MainActivity"
+    android:supportsAssist="true" />
