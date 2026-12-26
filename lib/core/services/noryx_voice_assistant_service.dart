@@ -27,6 +27,9 @@ import 'owner_voice_service.dart';
 import 'pcm16_decoder.dart';
 import 'sherpa_kws_worker.dart';
 
+/// Explicit microphone arming lifecycle for Home UI and error recovery.
+enum VoiceArmState { disarmed, arming, live, stopping, error }
+
 class PendingVoiceCall {
   const PendingVoiceCall({
     required this.request,
@@ -432,6 +435,13 @@ class NoryxVoiceAssistantService {
   final ValueNotifier<AssistantHoloState> holoState =
       ValueNotifier<AssistantHoloState>(AssistantHoloState.idle);
   final ValueNotifier<bool> isArmed = ValueNotifier<bool>(false);
+  final ValueNotifier<VoiceArmState> armState =
+      ValueNotifier<VoiceArmState>(VoiceArmState.disarmed);
+  final ValueNotifier<String> armErrorCode = ValueNotifier<String>('');
+  final ValueNotifier<String> armErrorMessage = ValueNotifier<String>('');
+  final ValueNotifier<KwsSensitivity> kwsSensitivity =
+      ValueNotifier<KwsSensitivity>(KwsSensitivity.balanced);
+  final ValueNotifier<bool> isDefaultAssistant = ValueNotifier<bool>(false);
   final ValueNotifier<bool> isCapturingPtt = ValueNotifier<bool>(false);
   final ValueNotifier<bool> overlayOpen = ValueNotifier<bool>(false);
   bool appInBackground = false;
@@ -454,7 +464,15 @@ class NoryxVoiceAssistantService {
   KwsModelPackLease? _kwsLease;
   StreamSubscription<Object?>? _audioSub;
   StreamSubscription<String>? _kwsSub;
+  StreamSubscription<Object?>? _wakeEventsSub;
+  VoidCallback? _onOpenWakeOverlay;
   String? _activeCaptureId;
+  Future<void>? _activeStopFuture;
+  Completer<void>? _armCapturingCompleter;
+  Completer<void>? _armFirstFrameCompleter;
+  final List<DateTime> _overflowTimestamps = [];
+  bool _turnStartedInBg = false;
+  int _turnGeneration = 0;
 
   bool _capturingCommand = false;
   bool _capturingEnrollmentSample = false;
@@ -486,6 +504,164 @@ class NoryxVoiceAssistantService {
   static const int _callConfirmSilenceMs = 650;
   static const int _postTtsSuppressMs = 1400;
   static const int _quietTurnCooldownMs = 2500;
+  static const int _armConfirmTimeoutSeconds = 5;
+  static const int _overflowLimitInWindow = 5;
+  static const Duration _overflowWindow = Duration(seconds: 5);
+  static const String _lockedActionMessage = 'Please unlock your phone to do that.';
+
+  static const Set<String> _kSafeLockedIntents = <String>{
+    'chat_local',
+    'get_time',
+    'get_date',
+    'device_battery',
+    'device_ram',
+    'device_storage',
+    'flashlight',
+    'refuse_unsafe',
+  };
+
+  @visibleForTesting
+  static bool isSafeLockedCommand(String normalizedCommand) {
+    final lower = normalizedCommand.trim().toLowerCase();
+    if (lower.isEmpty) return false;
+    return RegExp(
+      r'^(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening)|namaste|'
+      r'thanks|thank you|thx|cheers|shukriya|dhanyavad|'
+      r'how are you|how r u|kaise ho|'
+      r'who are you|what is your name|what\x27s your name|'
+      r'what can you do|help|commands|scripts|'
+      r'good night|sleep mode|night mode|'
+      r'(?:what(?:\x27s| is) the time|what time(?: is it)?|tell me the time|current time|time|time kya hua|kitne baje hai)|'
+      r'(?:what(?:\x27s| is) (?:the |today(?:\x27s)? )?(?:date|day)|today(?:\x27s)? (?:date|day)|what day is (?:it|today)|date|day|aaj kya date hai|aaj kaun sa din hai)|'
+      r'(?:check (?:my )?(?:battery|charge)|battery(?: level| percent| percentage| status)?|how much battery)|'
+      r'(?:check (?:my )?(?:ram|memory)|free ram|how much ram|ram kitna(?: free)? hai|memory status)|'
+      r'(?:check (?:my )?storage|free storage|how much storage|how much space(?: is left)?|space left|storage status)|'
+      r'(?:turn|switch)\s+(?:on|off)\s+(?:the\s+)?(?:torch|flashlight|flash)|(?:torch|flashlight)\s+(?:on|off))$',
+    ).hasMatch(lower);
+  }
+
+  @visibleForTesting
+  static bool isProtectedWhileLocked(String normalizedCommand) {
+    final lower = normalizedCommand.trim().toLowerCase();
+    if (lower.isEmpty) return false;
+    if (isSafeLockedCommand(lower)) return false;
+    return RegExp(
+      r'\b(?:open|launch|start|call|phone|dial|ring|play|song|music|spinwave|'
+      r'message|msg|text|sms|whatsapp|email|mail|gmail|inbox|'
+      r'note|notes|remind|reminder|reminders|alarm|calendar|'
+      r'setting|settings|wifi|bluetooth|airplane|hotspot|volume|brightness|mute|unmute|pause|resume|next|previous|prev|'
+      r'read|screen|tap|click|scroll|swipe|type|press|back|home|'
+      r'delete|remove|clear|search|find|memory|remember|document|pdf|file|contacts?)\b',
+    ).hasMatch(lower);
+  }
+
+  @visibleForTesting
+  static bool isAllowedLockedIntent(String intent) =>
+      _kSafeLockedIntents.contains(intent.trim().toLowerCase());
+
+  Future<void> loadKwsSensitivity() async {
+    try {
+      kwsSensitivity.value =
+          await LocalRuntimePreferences.instance.readKwsSensitivity();
+    } catch (_) {
+      kwsSensitivity.value = KwsSensitivity.balanced;
+    }
+  }
+
+  Future<void> setKwsSensitivity(KwsSensitivity preset) async {
+    kwsSensitivity.value = preset;
+    await LocalRuntimePreferences.instance.saveKwsSensitivity(preset);
+    unawaited(_bridge.logVoiceDiag(
+      'kws preset=${preset.name} th=${preset.keywordsThreshold} score=${preset.keywordsScore}',
+    ));
+  }
+
+  Future<void> refreshDefaultAssistant() async {
+    isDefaultAssistant.value = await _bridge.isDefaultAssistant();
+  }
+
+  /// Registers the single process-wide listener on `com.noryx.mobile/wake_events`
+  /// so overlay cancel and VoiceInteractionService triggers still work even when
+  /// the UI Activity is detached or rebuilt.
+  void ensureWakeEventListener({VoidCallback? onOpenWakeOverlay}) {
+    if (onOpenWakeOverlay != null) {
+      _onOpenWakeOverlay = onOpenWakeOverlay;
+    }
+    if (_wakeEventsSub != null) return;
+    _wakeEventsSub = _bridge.wakeOverlayEvents.listen((event) {
+      if (event is! Map) return;
+      final type = '${event['type'] ?? ''}';
+      if (type == 'wake_overlay') {
+        final inFg = event['inForeground'] == true;
+        if (inFg && homeTabSelected) return;
+        unawaited(() async {
+          if (appInBackground) {
+            final locked = await _bridge.isDeviceLocked();
+            if (!locked) return; // Unlocked background turns use the overlay pill only.
+          }
+          _onOpenWakeOverlay?.call();
+        }());
+        return;
+      }
+      if (type == 'overlay_cancel') {
+        unawaited(cancelActiveTurn(fromOverlayCancel: true));
+        return;
+      }
+      if (type == 'assistant_trigger') {
+        final source = '${event['source'] ?? ''}';
+        unawaited(_bridge.logVoiceDiag('assistant_trigger source=$source'));
+        if (source == 'vis_session') {
+          unawaited(triggerManualWakeTurn(fromAssistant: true));
+        } else if (source == 'vis_recreate') {
+          unawaited(() async {
+            final pref = await _bridge.getArmedPref();
+            if (pref &&
+                armState.value != VoiceArmState.live &&
+                armState.value != VoiceArmState.arming &&
+                armState.value != VoiceArmState.stopping) {
+              try {
+                await armWakeAssistant();
+              } catch (e) {
+                unawaited(_bridge.logVoiceDiag('vis_recreate arm failed type=${e.runtimeType}'));
+              }
+            }
+          }());
+        }
+      }
+    });
+  }
+
+  /// Cancels an active voice turn or TTS reply without disarming the wake mic.
+  Future<void> cancelActiveTurn({bool fromOverlayCancel = false}) async {
+    _turnGeneration++;
+    _capturingCommand = false;
+    _awaitingCallReply = false;
+    _processingTurn = false;
+    _turnStartedInBg = false;
+    _cmdBuffer.clear();
+    pendingCall.value = null;
+    audioEnergy.value = 0.0;
+    try { await _tts.stop(); } catch (_) {}
+    if (isArmed.value) {
+      holoState.value = AssistantHoloState.listening;
+      statusText.value = 'Armed · say "Hey NORYX"';
+    } else {
+      holoState.value = AssistantHoloState.idle;
+      statusText.value = 'Stopped · microphone off';
+    }
+    if (fromOverlayCancel) {
+      unawaited(_bridge.logVoiceDiag('overlay_cancel handled armed=${isArmed.value}'));
+    }
+    await dismissOverlay();
+    diagSnapshot.value = _buildDiagSnapshot();
+  }
+
+  static bool _isTransientBgBlock(String codeOrMessage) {
+    final upper = codeOrMessage.toUpperCase();
+    return upper.contains('BACKGROUND') ||
+        upper.contains('NOT_RESUMED') ||
+        upper.contains('FOREGROUND_SERVICE_START_NOT_ALLOWED');
+  }
 
   @visibleForTesting
   static const int debugMaxCmdSamples = _maxCmdSamples;
@@ -512,8 +688,81 @@ class NoryxVoiceAssistantService {
   static Float32List trimCommandAudioForTest(Float32List audio) => _trimCommandAudio(audio);
 
   /// Arms continuous user-visible foreground listening for "Hey NORYX".
+  /// Transitions `arming -> live` ONLY after receiving `status == 'capturing'`
+  /// and at least 1 audio frame within 5 s, with a single clean retry.
   Future<void> armWakeAssistant() async {
-    if (isArmed.value) return;
+    if (armState.value == VoiceArmState.live ||
+        armState.value == VoiceArmState.arming) {
+      return;
+    }
+    if (armState.value == VoiceArmState.stopping) {
+      final activeStop = _activeStopFuture;
+      if (activeStop != null) {
+        try {
+          await activeStop.timeout(const Duration(seconds: 3));
+        } catch (_) {
+          return;
+        }
+      }
+      if (armState.value == VoiceArmState.stopping) return;
+    }
+
+    ensureWakeEventListener();
+    await loadKwsSensitivity();
+    final preset = kwsSensitivity.value;
+    Object? lastError;
+
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await _armWakeAttempt(preset: preset, attempt: attempt);
+        return;
+      } catch (e) {
+        lastError = e;
+        unawaited(_bridge.logVoiceDiag(
+          'arm attempt=$attempt failed type=${e.runtimeType}',
+        ));
+        await _stopInternal(
+          userInitiated: false,
+          clearArmedPref: false,
+          leaveStateDisarmed: attempt == 1,
+        );
+        if (attempt == 1) {
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+        }
+      }
+    }
+
+    final rawErr = '$lastError';
+    final code = rawErr.contains('TimeoutException') ? 'ARM_TIMEOUT' : 'ARM_FAILED';
+    final message = rawErr.contains('TimeoutException')
+        ? 'Microphone did not deliver audio within ${_armConfirmTimeoutSeconds}s. Tap Re-arm.'
+        : 'Could not start microphone ($rawErr).';
+    armState.value = VoiceArmState.error;
+    armErrorCode.value = code;
+    armErrorMessage.value = message;
+    isArmed.value = false;
+    holoState.value = AssistantHoloState.error;
+    statusText.value = message;
+    if (!_isTransientBgBlock(rawErr)) {
+      unawaited(_bridge.setArmedPref(false));
+    }
+    diagSnapshot.value = _buildDiagSnapshot();
+    throw StateError(message);
+  }
+
+  Future<void> _armWakeAttempt({
+    required KwsSensitivity preset,
+    required int attempt,
+  }) async {
+    armState.value = VoiceArmState.arming;
+    armErrorCode.value = '';
+    armErrorMessage.value = '';
+    holoState.value = AssistantHoloState.listening;
+    statusText.value = attempt == 1
+        ? 'Arming microphone…'
+        : 'Retrying microphone arm…';
+    diagSnapshot.value = _buildDiagSnapshot();
+
     final lease = await ModelStore().acquireKwsPackLease();
     final pack = lease?.pack;
     if (pack == null || lease == null) {
@@ -527,7 +776,12 @@ class NoryxVoiceAssistantService {
     final worker = SherpaKwsWorker(maxOutstandingFrames: 12, stopOnWake: false);
     _kwsWorker = worker;
     try {
-      await worker.start(pack);
+      await worker.start(
+        pack,
+        keywordsScore: preset.keywordsScore,
+        keywordsThreshold: preset.keywordsThreshold,
+        maxActivePaths: preset.maxActivePaths,
+      );
     } catch (_) {
       _kwsWorker = null;
       _kwsLease = null;
@@ -543,18 +797,32 @@ class NoryxVoiceAssistantService {
     _lastProcessedByKws = 0;
     _lastWakeHits = 0;
     _lastRms = 0.0;
+    _overflowTimestamps.clear();
     final captureId = 'wake_${DateTime.now().microsecondsSinceEpoch}';
     _activeCaptureId = captureId;
+    final capCompleter = Completer<void>();
+    final frameCompleter = Completer<void>();
+    _armCapturingCompleter = capCompleter;
+    _armFirstFrameCompleter = frameCompleter;
+
     unawaited(_bridge.logVoiceDiag(
-      'arm start captureId=$captureId lifecycle=${_readLifecycleState()}',
+      'arm start attempt=$attempt captureId=$captureId preset=${preset.name} lifecycle=${_readLifecycleState()}',
     ));
 
     _kwsSub = worker.detections.listen(
       (kw) => unawaited(_onWakeDetected(kw)),
       onError: (Object err) {
         unawaited(_bridge.logVoiceDiag('kws error type=${err.runtimeType}'));
+        if (!capCompleter.isCompleted) capCompleter.completeError(err);
+        if (!frameCompleter.isCompleted) frameCompleter.completeError(err);
         statusText.value = 'Wake engine error: $err';
-        unawaited(stop());
+        if (armState.value == VoiceArmState.live) {
+          unawaited(stop(
+            userInitiated: false,
+            errorCode: 'KWS_ERROR',
+            errorMessage: 'Wake engine stopped unexpectedly. Tap Re-arm.',
+          ));
+        }
       },
     );
 
@@ -562,20 +830,39 @@ class NoryxVoiceAssistantService {
       (event) => _onAudioEvent(event, worker, captureId),
       onError: (Object err) {
         unawaited(_bridge.logVoiceDiag('mic stream error type=${err.runtimeType}'));
+        if (!capCompleter.isCompleted) capCompleter.completeError(err);
+        if (!frameCompleter.isCompleted) frameCompleter.completeError(err);
         statusText.value = 'Microphone stream error: $err';
-        unawaited(stop());
+        if (armState.value == VoiceArmState.live) {
+          unawaited(stop(
+            userInitiated: false,
+            errorCode: 'STREAM_ERROR',
+            errorMessage: 'Microphone stream stopped unexpectedly. Tap Re-arm.',
+          ));
+        }
       },
     );
 
     try {
       await _bridge.startVoiceCapture(captureId: captureId);
-    } catch (_) {
-      await stop();
-      rethrow;
+      await Future.wait([
+        capCompleter.future,
+        frameCompleter.future,
+      ]).timeout(const Duration(seconds: _armConfirmTimeoutSeconds));
+    } finally {
+      if (identical(_armCapturingCompleter, capCompleter)) {
+        _armCapturingCompleter = null;
+      }
+      if (identical(_armFirstFrameCompleter, frameCompleter)) {
+        _armFirstFrameCompleter = null;
+      }
     }
+
     isArmed.value = true;
+    armState.value = VoiceArmState.live;
     holoState.value = AssistantHoloState.listening;
-    statusText.value = 'Arming microphone… say "Hey NORYX"';
+    statusText.value = 'Armed · mic live · say "Hey NORYX"';
+    unawaited(_bridge.setArmedPref(true));
     _diagTimer?.cancel();
     _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) => _emitDiagSummary());
     diagSnapshot.value = _buildDiagSnapshot();
@@ -805,32 +1092,48 @@ class NoryxVoiceAssistantService {
 
   /// Manually opens the golden particle entity & runs ONE voice turn
   /// (works both when armed AND without requiring the KWS model pack!).
-  Future<void> triggerManualWakeTurn() async {
+  Future<void> triggerManualWakeTurn({bool fromAssistant = false}) async {
     if (_processingTurn || _capturingCommand) return;
     final permitted = await _ensureMicAndNotificationPermissions();
     if (!permitted) return;
     if (isArmed.value) {
-      await _onWakeDetected('PUSH_TO_TALK');
+      await _onWakeDetected(fromAssistant ? 'ASSISTANT_TRIGGER' : 'PUSH_TO_TALK');
       return;
     }
     _processingTurn = true;
+    _turnStartedInBg = appInBackground;
+    final gen = ++_turnGeneration;
     lastTranscript.value = '';
     lastReply.value = '';
     lastPerfSummary.value = '';
-    overlayOpen.value = true;
     holoState.value = AssistantHoloState.capturingCommand;
     statusText.value = 'Listening… speak your command';
+    if (appInBackground) {
+      final locked = await _bridge.isDeviceLocked();
+      if (locked) {
+        unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
+      } else {
+        unawaited(_bridge.updateOverlayState(state: 'listening', text: 'Listening…'));
+      }
+    } else {
+      overlayOpen.value = true;
+    }
     try {
       final audio = await captureSingleUtterance(
         duration: const Duration(seconds: 8),
         stopOnSilence: true,
       );
-      await _processCommandAudio(audio, isExplicitPtt: true);
+      if (gen != _turnGeneration) return;
+      await _processCommandAudio(audio, isExplicitPtt: true, turnGen: gen);
     } catch (e) {
       holoState.value = AssistantHoloState.error;
       statusText.value = 'Microphone error: $e';
       lastReply.value = '$e';
+      if (_turnStartedInBg) {
+        unawaited(_bridge.updateOverlayState(state: 'error', text: 'Mic error', autoHideMs: 2500));
+      }
       _processingTurn = false;
+      _turnStartedInBg = false;
     }
   }
 
@@ -918,22 +1221,62 @@ class NoryxVoiceAssistantService {
     final type = event['type'];
     if (type == 'status') {
       final st = event['status'];
-      if (st == 'capturing' && isArmed.value && !_processingTurn && !_capturingCommand) {
-        unawaited(_bridge.logVoiceDiag('status=capturing captureId=$captureId armed=true'));
-        statusText.value = 'Armed · mic live · say "Hey NORYX"';
-      } else if (st == 'stopped' && isArmed.value) {
-        unawaited(_bridge.logVoiceDiag('status=stopped unexpected=true captureId=$captureId'));
-        unawaited(stop());
+      if (st == 'capturing') {
+        unawaited(_bridge.logVoiceDiag('status=capturing captureId=$captureId armed=${isArmed.value} state=${armState.value.name}'));
+        if (!(_armCapturingCompleter?.isCompleted ?? true)) {
+          _armCapturingCompleter!.complete();
+        }
+        if (isArmed.value && !_processingTurn && !_capturingCommand) {
+          statusText.value = 'Armed · mic live · say "Hey NORYX"';
+        }
+      } else if (st == 'stopped') {
+        if (!(_armCapturingCompleter?.isCompleted ?? true)) {
+          _armCapturingCompleter!.completeError(StateError('CAPTURE_STOPPED_EARLY'));
+        }
+        if (!(_armFirstFrameCompleter?.isCompleted ?? true)) {
+          _armFirstFrameCompleter!.completeError(StateError('CAPTURE_STOPPED_EARLY'));
+        }
+        if (armState.value == VoiceArmState.live) {
+          unawaited(_bridge.logVoiceDiag('status=stopped unexpected=true captureId=$captureId'));
+          unawaited(stop(
+            userInitiated: false,
+            errorCode: 'UNEXPECTED_STOP',
+            errorMessage: 'Microphone stopped unexpectedly. Tap Re-arm.',
+          ));
+        }
       }
       return;
     }
     if (type == 'error') {
       final code = '${event['code'] ?? 'AUDIO_ERROR'}';
       final msg = '${event['message'] ?? code}';
-      unawaited(_bridge.logVoiceDiag('error code=$code captureId=$captureId armed=${isArmed.value}'));
+      unawaited(_bridge.logVoiceDiag('error code=$code captureId=$captureId state=${armState.value.name}'));
+      if (code == 'AUDIO_EVENT_QUEUE_OVERFLOW') {
+        final now = DateTime.now();
+        _overflowTimestamps.removeWhere((t) => now.difference(t) > _overflowWindow);
+        _overflowTimestamps.add(now);
+        unawaited(_bridge.logVoiceDiag('overflow transient count=${_overflowTimestamps.length}/$_overflowLimitInWindow'));
+        if (_overflowTimestamps.length < _overflowLimitInWindow) {
+          return;
+        }
+      }
+      if (!(_armCapturingCompleter?.isCompleted ?? true)) {
+        _armCapturingCompleter!.completeError(StateError('$msg ($code)'));
+      }
+      if (!(_armFirstFrameCompleter?.isCompleted ?? true)) {
+        _armFirstFrameCompleter!.completeError(StateError('$msg ($code)'));
+      }
       statusText.value = 'Microphone error: $msg ($code)';
       holoState.value = AssistantHoloState.error;
-      unawaited(stop());
+      if (armState.value == VoiceArmState.live) {
+        unawaited(stop(
+          userInitiated: false,
+          errorCode: code,
+          errorMessage: code == 'AUDIO_EVENT_QUEUE_OVERFLOW'
+              ? 'Audio queue overflowed repeatedly. Tap Re-arm.'
+              : 'Microphone error ($code). Tap Re-arm.',
+        ));
+      }
       return;
     }
     if (type != 'audio') return;
@@ -941,6 +1284,9 @@ class NoryxVoiceAssistantService {
     final samples = decodePcm16Le(frame.pcm16);
     _armedFrameCount++;
     _framesReceived++;
+    if (!(_armFirstFrameCompleter?.isCompleted ?? true)) {
+      _armFirstFrameCompleter!.complete();
+    }
 
     if (_capturingEnrollmentSample) {
       final cb = _activeSampleCallback;
@@ -1035,8 +1381,12 @@ class NoryxVoiceAssistantService {
       return;
     }
     _processingTurn = true;
+    final inBg = appInBackground;
+    final isHomeInline = isHomeInlineActive;
+    _turnStartedInBg = inBg;
+    final gen = ++_turnGeneration;
     unawaited(_bridge.logVoiceDiag(
-      'wake hit kw=$safeKw lifecycle=${_readLifecycleState()} inline=$isHomeInlineActive bg=$appInBackground homeTab=$homeTabSelected',
+      'wake hit kw=$safeKw lifecycle=${_readLifecycleState()} inline=$isHomeInline bg=$inBg homeTab=$homeTabSelected',
     ));
     lastTranscript.value = '';
     lastReply.value = '';
@@ -1045,18 +1395,9 @@ class NoryxVoiceAssistantService {
     _awaitingCallReply = false;
     holoState.value = AssistantHoloState.wakeDetected;
     statusText.value = 'Listening… say your command';
-    // Keep Home-screen wake completely inline; only fire full-screen wake
-    // overlay when backgrounded, locked, or on another tab. Never pre-set
-    // overlayOpen=true here or NoryxApp skips pushing WakeOverlayScreen!
-    if (!isHomeInlineActive) {
-      unawaited(_bridge.logVoiceDiag(
-        'triggerWakeOverlay call bg=$appInBackground homeTab=$homeTabSelected',
-      ));
-      unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
-    } else {
-      unawaited(_bridge.logVoiceDiag('triggerWakeOverlay skipped inline=true'));
-    }
 
+    // Start buffering command audio IMMEDIATELY (with pre-roll) before any
+    // async overlay IPC or model load so zero opening words are ever lost.
     _cmdBuffer
       ..clear()
       ..addAll(_preRollBuffer);
@@ -1067,6 +1408,38 @@ class NoryxVoiceAssistantService {
     _capturingCommand = true;
     holoState.value = AssistantHoloState.capturingCommand;
     diagSnapshot.value = _buildDiagSnapshot();
+
+    // Never push WakeOverlayScreen or launch MainActivity when unlocked in background.
+    unawaited(_presentWakeUi(
+      inBg: inBg,
+      isHomeInline: isHomeInline,
+      turnGen: gen,
+    ));
+  }
+
+  Future<void> _presentWakeUi({
+    required bool inBg,
+    required bool isHomeInline,
+    required int turnGen,
+  }) async {
+    if (inBg) {
+      final locked = await _bridge.isDeviceLocked();
+      if (turnGen != _turnGeneration) return;
+      if (locked) {
+        unawaited(_bridge.logVoiceDiag('triggerWakeOverlay call locked=true bg=true'));
+        unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
+      } else {
+        unawaited(_bridge.logVoiceDiag('overlay pill listening bg=true locked=false'));
+        unawaited(_bridge.updateOverlayState(state: 'listening', text: 'Listening…'));
+      }
+      return;
+    }
+    if (!isHomeInline) {
+      unawaited(_bridge.logVoiceDiag('triggerWakeOverlay call bg=false homeTab=$homeTabSelected'));
+      unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
+    } else {
+      unawaited(_bridge.logVoiceDiag('triggerWakeOverlay skipped inline=true'));
+    }
   }
 
   Future<void> _speakGuarded(String text) async {
@@ -1090,14 +1463,19 @@ class NoryxVoiceAssistantService {
   Future<void> _processCommandAudio(
     Float32List audio16k, {
     bool isExplicitPtt = false,
+    int? turnGen,
   }) async {
+    final gen = turnGen ?? _turnGeneration;
+    final inBg = _turnStartedInBg || appInBackground;
     var cancelledSilently = false;
     try {
       final outcome = await _evaluateCommandAudio(
         audio16k,
         speakReply: true,
         isExplicitPtt: isExplicitPtt,
+        turnGen: gen,
       );
+      if (gen != _turnGeneration) return;
       cancelledSilently = outcome.transcript.isEmpty && outcome.reply.isEmpty;
       if (outcome.callPrompt != null && isArmed.value) {
         _awaitingCallReply = true;
@@ -1107,30 +1485,51 @@ class NoryxVoiceAssistantService {
         _lastSpeechAt = DateTime.now();
         _capturingCommand = true;
         holoState.value = AssistantHoloState.capturingCommand;
-        statusText.value = 'Say "Yes" to call ${outcome.callPrompt!.selected.name}, or "No" to cancel.';
+        final callPromptText = 'Say "Yes" to call ${outcome.callPrompt!.selected.name}, or "No" to cancel.';
+        statusText.value = callPromptText;
+        if (inBg) {
+          unawaited(_bridge.updateOverlayState(state: 'listening', text: 'Confirm call: Yes / No'));
+        }
         return;
       }
       if (cancelledSilently || (outcome.transcript.isEmpty && !isExplicitPtt)) {
         _applyQuietWakeCooldown();
         await dismissOverlay();
       } else if (!isExplicitPtt && outcome.transcript.isNotEmpty) {
-        if (appInBackground) {
+        if (inBg) {
           unawaited(_updateBgNotification(
             'NORYX: ${outcome.transcript}',
             outcome.reply.isNotEmpty ? outcome.reply : 'Done',
           ));
+          unawaited(_bridge.updateOverlayState(
+            state: 'speaking',
+            text: outcome.reply.isNotEmpty ? outcome.reply : 'Done',
+            autoHideMs: 2500,
+          ));
         }
         // Clear stale "Listening… say your command" wake banner once handled.
         try { await _bridge.dismissWakeOverlay(); } catch (_) {}
+      } else if (inBg && outcome.reply.isNotEmpty) {
+        unawaited(_bridge.updateOverlayState(
+          state: 'speaking',
+          text: outcome.reply,
+          autoHideMs: 2500,
+        ));
+      }
+    } catch (e) {
+      if (inBg) {
+        unawaited(_bridge.updateOverlayState(state: 'error', text: 'Error handling command', autoHideMs: 2500));
       }
     } finally {
       audio16k.fillRange(0, audio16k.length, 0);
-      if (appInBackground) {
-        // Immediately shed heavy ASR/TTS/Speaker isolates in background so
+      if (inBg) {
+        // Strictly shed heavy ASR/LLM/TTS/Speaker isolates in background so
         // ColorOS Athena o-kill(40) never kills the armed KWS service (~15 MB).
-        unawaited(releaseIdleModels());
+        await LocalLlmService.instance.unload();
+        await releaseIdleModels();
       }
-      if (!_awaitingCallReply) {
+      if (!_awaitingCallReply && gen == _turnGeneration) {
+        _turnStartedInBg = false;
         _processingTurn = false;
         audioEnergy.value = 0.0;
         if (isArmed.value) {
@@ -1153,6 +1552,13 @@ class NoryxVoiceAssistantService {
     try {
       final pending = pendingCall.value;
       if (pending == null) return;
+      if (await _bridge.isDeviceLocked()) {
+        await resolvePendingCall(confirmed: false);
+        statusText.value = _lockedActionMessage;
+        lastReply.value = _lockedActionMessage;
+        await _speakGuarded(_lockedActionMessage);
+        return;
+      }
       final enrolled = await _ownerVoice.hasEnrolledProfile();
       if (requireOwnerVoice && enrolled) {
         final check = await _ownerVoice.verifyAudio(audio16k);
@@ -1219,7 +1625,10 @@ class NoryxVoiceAssistantService {
     Float32List audio16k, {
     required bool speakReply,
     bool isExplicitPtt = false,
+    int? turnGen,
   }) async {
+    final gen = turnGen ?? _turnGeneration;
+    final inBg = _turnStartedInBg || appInBackground;
     final turnWatch = Stopwatch()..start();
     var spkMs = 0;
     var asrMs = 0;
@@ -1227,6 +1636,10 @@ class NoryxVoiceAssistantService {
     var llmTtftMs = -1;
     var llmTotalMs = 0;
     var firstTtsMs = -1;
+
+    if (inBg) {
+      unawaited(_bridge.updateOverlayState(state: 'loading', text: 'Transcribing offline…'));
+    }
 
     // 1. Prepare ASR + optional Silero VAD & check owner enrollment
     final enrolled = await _ownerVoice.hasEnrolledProfile();
@@ -1237,6 +1650,9 @@ class NoryxVoiceAssistantService {
       const msg = 'Offline speech recognition model is not ready yet. Open Model Manager to verify bundled models.';
       statusText.value = msg;
       lastReply.value = msg;
+      if (inBg) {
+        unawaited(_bridge.updateOverlayState(state: 'error', text: 'ASR model missing', autoHideMs: 2500));
+      }
       if (speakReply && isExplicitPtt) await _speakGuarded(msg);
       return (transcript: '', reply: msg, callPrompt: null);
     }
@@ -1340,18 +1756,22 @@ class NoryxVoiceAssistantService {
     }
 
     final rawTranscript = await asrFuture;
-    // Free heavy speaker/ASR isolates BEFORE loading Kokoro TTS or Qwen in
-    // background/low-RAM states so total RSS stays well below ColorOS o-kill.
-    if (appInBackground) {
-      unawaited(_whisper.unload());
-      unawaited(_ownerVoice.releaseIdleModels());
+    // Strictly sequence heavy isolates in background: ASR -> unload BEFORE
+    // LLM load or TTS synth so peak RSS stays well below ColorOS o-kill.
+    if (inBg) {
+      await _whisper.unload();
+      await _ownerVoice.releaseIdleModels();
     } else if (runOwnerCheck) {
       unawaited(_ownerVoice.releaseIdleModels());
     }
+    if (gen != _turnGeneration) {
+      return (transcript: '', reply: '', callPrompt: null);
+    }
     final transcript = ActionRouter.normalizeSpokenCommand(rawTranscript);
     lastTranscript.value = rawTranscript.trim();
-    if (appInBackground && transcript.isNotEmpty) {
+    if (inBg && transcript.isNotEmpty) {
       unawaited(_updateBgNotification('NORYX heard', rawTranscript.trim()));
+      unawaited(_bridge.updateOverlayState(state: 'thinking', text: 'Thinking…'));
     }
     if (transcript.isEmpty) {
       if (!isExplicitPtt) {
@@ -1380,17 +1800,58 @@ class NoryxVoiceAssistantService {
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
-    // 3. Execute instant normalized local action OR stream Qwen2.5 -> TTS live!
+    // 3. Enforce lock-screen protected action gate, then execute instant
+    //    normalized local action OR run Qwen2.5 -> unload (bg) -> TTS!
     holoState.value = AssistantHoloState.executing;
     statusText.value = 'Processing: "$transcript"';
+    final isLocked = await _bridge.isDeviceLocked();
+    if (gen != _turnGeneration) {
+      return (transcript: '', reply: '', callPrompt: null);
+    }
+    if (isLocked && isProtectedWhileLocked(transcript)) {
+      pendingCall.value = null;
+      _awaitingCallReply = false;
+      const lockedReply = _lockedActionMessage;
+      lastReply.value = lockedReply;
+      holoState.value = AssistantHoloState.speaking;
+      statusText.value = lockedReply;
+      if (inBg) {
+        unawaited(_bridge.updateOverlayState(
+          state: 'speaking',
+          text: lockedReply,
+          autoHideMs: 2500,
+        ));
+      }
+      if (speakReply) {
+        final ttsSw = Stopwatch()..start();
+        await _speakGuarded(lockedReply);
+        firstTtsMs = ttsSw.elapsedMilliseconds;
+      }
+      turnWatch.stop();
+      _recordPerfSummary(
+        asrMs: asrMs,
+        llmTotalMs: 0,
+        ttsMs: firstTtsMs >= 0 ? firstTtsMs : _tts.lastSynthMs.value,
+        speakReply: speakReply,
+      );
+      return (transcript: rawTranscript.trim(), reply: lockedReply, callPrompt: null);
+    }
+
+    ActionResult routed;
     final routerSw = Stopwatch()..start();
-    final handsFreeQuickCall =
-        await LocalRuntimePreferences.instance.readHandsFreeQuickCall();
-    final routed = await _router.execute(
-      transcript,
-      principal: ActionPrincipal.interactiveUi,
-      allowInstantSavedDirectCall: handsFreeQuickCall,
-    );
+    if (isLocked && !isSafeLockedCommand(transcript)) {
+      // Unknown/general utterance while locked: defer to LLM intent classifier
+      // so harmless chat answers still work while any protected intent is blocked.
+      routed = const ActionResult(message: '', handled: false);
+    } else {
+      final handsFreeQuickCall =
+          await LocalRuntimePreferences.instance.readHandsFreeQuickCall();
+      routed = await _router.execute(
+        transcript,
+        principal: ActionPrincipal.interactiveUi,
+        allowInstantSavedDirectCall: !isLocked && handsFreeQuickCall,
+      );
+    }
     routerSw.stop();
     routerMs = routerSw.elapsedMilliseconds;
 
@@ -1428,6 +1889,9 @@ class NoryxVoiceAssistantService {
       lastReply.value = reply;
       holoState.value = AssistantHoloState.speaking;
       statusText.value = reply;
+      if (inBg) {
+        unawaited(_bridge.updateOverlayState(state: 'speaking', text: reply));
+      }
       if (speakReply) {
         final ttsSw = Stopwatch()..start();
         await _speakGuarded(reply);
@@ -1436,10 +1900,15 @@ class NoryxVoiceAssistantService {
     } else {
       final selectedLlm = await LocalRuntimePreferences.instance.readSelectedModelPath();
       if (selectedLlm == null) {
-        reply = 'No local LLM connected. Open Model Manager to load the bundled NORYX Qwen2.5 0.5B model.';
+        reply = isLocked
+            ? _lockedActionMessage
+            : 'No local LLM connected. Open Model Manager to load the bundled NORYX Qwen2.5 0.5B model.';
         lastReply.value = reply;
         holoState.value = AssistantHoloState.speaking;
         statusText.value = reply;
+        if (inBg) {
+          unawaited(_bridge.updateOverlayState(state: 'speaking', text: reply));
+        }
         if (speakReply) {
           final ttsSw = Stopwatch()..start();
           await _speakGuarded(reply);
@@ -1448,6 +1917,9 @@ class NoryxVoiceAssistantService {
       } else {
         holoState.value = AssistantHoloState.interpretingCommand;
         statusText.value = 'Thinking locally…';
+        if (inBg) {
+          unawaited(_bridge.updateOverlayState(state: 'thinking', text: 'Thinking locally…'));
+        }
         final llmSw = Stopwatch()..start();
         if (LocalLlmService.instance.activePath != selectedLlm) {
           await LocalLlmService.instance.load(selectedLlm);
@@ -1481,8 +1953,39 @@ class NoryxVoiceAssistantService {
           );
           llmSw.stop();
           llmTotalMs = llmSw.elapsedMilliseconds;
+          if (inBg) {
+            await LocalLlmService.instance.unload();
+          }
+          if (gen != _turnGeneration) {
+            return (transcript: '', reply: '', callPrompt: null);
+          }
 
           final parsed = NoryxModelResponse.parse(rawOutput);
+          if (isLocked && !isAllowedLockedIntent(parsed.intent)) {
+            pendingCall.value = null;
+            _awaitingCallReply = false;
+            reply = _lockedActionMessage;
+            lastReply.value = reply;
+            holoState.value = AssistantHoloState.speaking;
+            statusText.value = reply;
+            if (inBg) {
+              unawaited(_bridge.updateOverlayState(state: 'speaking', text: reply, autoHideMs: 2500));
+            }
+            if (speakReply) {
+              final ttsSw = Stopwatch()..start();
+              await _speakGuarded(reply);
+              firstTtsMs = ttsSw.elapsedMilliseconds;
+            }
+            turnWatch.stop();
+            _recordPerfSummary(
+              asrMs: asrMs,
+              llmTotalMs: llmTotalMs,
+              ttsMs: firstTtsMs >= 0 ? firstTtsMs : _tts.lastSynthMs.value,
+              speakReply: speakReply,
+            );
+            return (transcript: rawTranscript.trim(), reply: reply, callPrompt: null);
+          }
+
           final executed = await _intentExecutor.executeResponse(
             parsed,
             principal: ActionPrincipal.interactiveUi,
@@ -1500,6 +2003,9 @@ class NoryxVoiceAssistantService {
             lastReply.value = reply;
             holoState.value = AssistantHoloState.speaking;
             statusText.value = reply;
+            if (inBg) {
+              unawaited(_bridge.updateOverlayState(state: 'speaking', text: reply));
+            }
             if (speakReply) {
               final ttsSw = Stopwatch()..start();
               await _speakGuarded(reply);
@@ -1523,14 +2029,17 @@ class NoryxVoiceAssistantService {
           lastReply.value = reply;
           holoState.value = AssistantHoloState.speaking;
           statusText.value = reply;
+          if (inBg) {
+            unawaited(_bridge.updateOverlayState(state: 'speaking', text: reply));
+          }
           if (speakReply) {
             final ttsSw = Stopwatch()..start();
             await _speakGuarded(reply);
             firstTtsMs = ttsSw.elapsedMilliseconds;
           }
         } else {
-          // Sentence-by-sentence streaming TTS queue: start speaking sentence 1
-          // the moment Qwen finishes it while Qwen generates sentence 2 in parallel.
+          // Sentence-by-sentence streaming TTS queue (foreground only); in
+          // background strictly unload LLM before starting TTS so RSS stays low.
           final liveText = StringBuffer();
           final sentenceBuf = StringBuffer();
           Future<void> ttsChain = Future<void>.value();
@@ -1561,29 +2070,46 @@ class NoryxVoiceAssistantService {
                 lastReply.value = current;
                 statusText.value = current;
               }
-              final pending = sentenceBuf.toString();
-              final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
-              if (match != null && match.group(1)!.trim().length >= 16) {
-                final chunk = match.group(1)!;
-                sentenceBuf
-                  ..clear()
-                  ..write(pending.substring(match.end));
-                enqueueSentence(chunk);
+              if (!inBg) {
+                final pending = sentenceBuf.toString();
+                final match = RegExp(r'^(.+?[.!?\n])(?:\s+|$)', dotAll: true).firstMatch(pending);
+                if (match != null && match.group(1)!.trim().length >= 16) {
+                  final chunk = match.group(1)!;
+                  sentenceBuf
+                    ..clear()
+                    ..write(pending.substring(match.end));
+                  enqueueSentence(chunk);
+                }
               }
             },
           );
           llmSw.stop();
           llmTotalMs = llmSw.elapsedMilliseconds;
+          if (inBg) {
+            await LocalLlmService.instance.unload();
+          }
+          if (gen != _turnGeneration) {
+            return (transcript: '', reply: '', callPrompt: null);
+          }
           reply = sanitizeSpokenReply(rawReply);
           lastReply.value = reply;
           statusText.value = reply;
-          final tail = sentenceBuf.toString().trim();
-          if (tail.isNotEmpty) {
-            enqueueSentence(tail, force: true);
-          } else if (!queuedAnySpeech && speakReply) {
-            enqueueSentence(reply, force: true);
+          if (inBg) {
+            unawaited(_bridge.updateOverlayState(state: 'speaking', text: reply));
+            if (speakReply && reply.isNotEmpty) {
+              final ttsSw = Stopwatch()..start();
+              await _speakGuarded(reply);
+              firstTtsMs = ttsSw.elapsedMilliseconds;
+            }
+          } else {
+            final tail = sentenceBuf.toString().trim();
+            if (tail.isNotEmpty) {
+              enqueueSentence(tail, force: true);
+            } else if (!queuedAnySpeech && speakReply) {
+              enqueueSentence(reply, force: true);
+            }
+            await ttsChain;
           }
-          await ttsChain;
         }
       }
     }
@@ -1708,16 +2234,51 @@ class NoryxVoiceAssistantService {
   Future<void> dismissOverlay() async {
     unawaited(_bridge.logVoiceDiag('dismissOverlay'));
     overlayOpen.value = false;
+    unawaited(_bridge.hideWakeOverlay());
     try { await _bridge.dismissWakeOverlay(); } catch (_) {}
   }
 
-  Future<void> stop() async {
+  Future<void> stop({
+    bool userInitiated = true,
+    String? errorCode,
+    String? errorMessage,
+  }) {
+    final active = _activeStopFuture;
+    if (active != null) return active;
+    final op = _stopInternal(
+      userInitiated: userInitiated,
+      clearArmedPref: userInitiated,
+      leaveStateDisarmed: userInitiated,
+      errorCode: errorCode,
+      errorMessage: errorMessage,
+    );
+    _activeStopFuture = op;
+    return op.whenComplete(() {
+      if (identical(_activeStopFuture, op)) _activeStopFuture = null;
+    });
+  }
+
+  Future<void> _stopInternal({
+    required bool userInitiated,
+    required bool clearArmedPref,
+    required bool leaveStateDisarmed,
+    String? errorCode,
+    String? errorMessage,
+  }) async {
+    _turnGeneration++;
     _diagTimer?.cancel();
     _diagTimer = null;
+    armState.value = VoiceArmState.stopping;
     final currentWorker = _kwsWorker;
     if (currentWorker != null) {
       _lastProcessedByKws = currentWorker.framesProcessedByKws;
       _lastWakeHits = currentWorker.wakeHits;
+    }
+    if (!(_armCapturingCompleter?.isCompleted ?? true)) {
+      _armCapturingCompleter!.completeError(StateError('STOPPED'));
+    }
+    if (!(_armFirstFrameCompleter?.isCompleted ?? true)) {
+      _armFirstFrameCompleter!.completeError(StateError('STOPPED'));
     }
     isArmed.value = false;
     _capturingCommand = false;
@@ -1725,19 +2286,23 @@ class NoryxVoiceAssistantService {
     _activeSampleCallback = null;
     _awaitingCallReply = false;
     _processingTurn = false;
+    _turnStartedInBg = false;
     _armedFrameCount = 0;
+    _overflowTimestamps.clear();
     pendingCall.value = null;
     _cmdBuffer.clear();
     _preRollBuffer.clear();
     audioEnergy.value = 0.0;
-    holoState.value = AssistantHoloState.idle;
-    statusText.value = 'Stopped · microphone off';
     diagSnapshot.value = _buildDiagSnapshot();
 
     final captureId = _activeCaptureId;
     _activeCaptureId = null;
     if (captureId != null) {
-      try { await _bridge.stopVoiceCapture(captureId: captureId); } catch (_) {}
+      try {
+        await _bridge
+            .stopVoiceCapture(captureId: captureId)
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
       _lastTempCaptureStoppedAt = DateTime.now();
     }
     await _tts.stop();
@@ -1755,5 +2320,28 @@ class NoryxVoiceAssistantService {
     _kwsLease = null;
     try { await lease?.close(); } catch (_) {}
     await dismissOverlay();
+
+    if (clearArmedPref) {
+      unawaited(_bridge.setArmedPref(false));
+    }
+    if (userInitiated || leaveStateDisarmed) {
+      armState.value = VoiceArmState.disarmed;
+      armErrorCode.value = '';
+      armErrorMessage.value = '';
+      holoState.value = AssistantHoloState.idle;
+      statusText.value = 'Stopped · microphone off';
+    } else {
+      final code = errorCode ?? 'CAPTURE_STOPPED';
+      final msg = errorMessage ?? 'Microphone stopped unexpectedly. Tap Re-arm.';
+      armState.value = VoiceArmState.error;
+      armErrorCode.value = code;
+      armErrorMessage.value = msg;
+      holoState.value = AssistantHoloState.error;
+      statusText.value = msg;
+      if (appInBackground) {
+        unawaited(_bridge.showRearmNotification(msg));
+      }
+    }
+    diagSnapshot.value = _buildDiagSnapshot();
   }
 }
