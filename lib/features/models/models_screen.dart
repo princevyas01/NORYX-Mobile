@@ -658,7 +658,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
               badge: 'KOKORO V1.0 EN',
               badgeColor: NoryxTheme.success,
               subtitle:
-                  'English-only Kokoro v1.0 INT8 (af_heart default, 1.08×) with espeak-ng-data, custom NORYX lexicon, and sentence-chunked playback.',
+                  'Instant offline Android voice is default (~0.2s, strictly offline). Turn it off below for Kokoro v1.0 INT8 Studio mode (af_heart default, 1.08×).',
             ),
             const SizedBox(height: 12),
             _resourceCard(),
@@ -1190,6 +1190,50 @@ class _ModelsScreenState extends State<ModelsScreen> {
             _sectionHeader(role.label.toUpperCase(), badge: badge, badgeColor: badgeColor),
             const SizedBox(height: 6),
             Text(subtitle, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
+            if (role == ModelRole.tts) ...[
+              const SizedBox(height: 10),
+              ValueListenableBuilder<bool>(
+                valueListenable: NoryxTtsService.instance.fastDeviceTts,
+                builder: (_, fastEnabled, _) => Container(
+                  decoration: BoxDecoration(
+                    color: NoryxTheme.surfaceAlt,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: fastEnabled
+                          ? NoryxTheme.success.withValues(alpha: 0.45)
+                          : NoryxTheme.hairline,
+                    ),
+                  ),
+                  child: SwitchListTile(
+                    dense: true,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                    title: const Text(
+                      'Instant offline device voice (recommended)',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: const Text(
+                      'Replies in ~0.2s using strictly offline Android speech (no network voices). Turn off for Kokoro v1.0 INT8, which runs slower on CPU.',
+                      style: TextStyle(fontSize: 10, color: NoryxTheme.muted, height: 1.3),
+                    ),
+                    value: fastEnabled,
+                    onChanged: (v) async {
+                      await _prefs.saveFastDeviceTts(v);
+                      NoryxTtsService.instance.fastDeviceTts.value = v;
+                      if (v) {
+                        unawaited(NoryxTtsService.instance.releaseIdleModels());
+                      }
+                      if (mounted) {
+                        _setStatus(
+                          v
+                              ? 'Instant offline device voice enabled (~0.2s replies, no network voices).'
+                              : 'Studio mode enabled: Kokoro v1.0 INT8 (${NoryxTtsService.voiceOptionForSid(NoryxTtsService.instance.kokoroSpeakerId.value).label}).',
+                        );
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             if (localVoiceEntries.isEmpty && entries.isEmpty)
               const Text(
