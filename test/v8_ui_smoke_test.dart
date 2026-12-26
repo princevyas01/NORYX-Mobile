@@ -47,14 +47,14 @@ void main() {
       }
       if (call.method == 'getBundledModelsStatus' || call.method == 'installBundledModels') {
         return <String, Object?>{
-          'bundleVersion': '2026-12-26.3',
+          'bundleVersion': '2026-12-26.5',
           'installed': false,
           'installing': false,
           'progressBytes': 0,
-          'totalBytes': 1039523128,
+          'totalBytes': 898222642,
           'currentModel': '',
           'error': null,
-          'modelCount': 7,
+          'modelCount': 6,
           'manifestPath': null,
         };
       }
