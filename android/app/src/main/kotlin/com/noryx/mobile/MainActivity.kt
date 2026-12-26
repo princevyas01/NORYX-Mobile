@@ -29,6 +29,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
 import java.util.Locale
@@ -119,6 +120,13 @@ class MainActivity : FlutterFragmentActivity() {
                 when (call.method) {
                     "getDeviceInfo" -> result.success(getDeviceInfo())
                     "sha256File" -> sha256File(call, result)
+                    "logVoiceDiag" -> {
+                        val raw = call.argument<String>("msg").orEmpty()
+                        val sanitized = raw.replace('\r', ' ').replace('\n', ' ').take(400)
+                        Log.i("NORYX-VOICE", "[DART] $sanitized")
+                        result.success(null)
+                    }
+                    "getVoiceDiagCounters" -> result.success(VoiceCaptureService.getDiagCounters(activityResumed))
                     "getBundledModelsStatus" -> result.success(BundledModelInstaller.get(this).getStatus())
                     "installBundledModels" -> result.success(BundledModelInstaller.get(this).startInstallIfNeeded(filesDir))
                     "startVoiceCapture" -> startVoiceCapture(call, result)
@@ -735,6 +743,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        VoiceCaptureService.lastActivityResumed = true
         // Reconcile any alarm registrations missed by an interrupted boot broadcast.
         try {
             ReminderScheduler.reschedulePending(this, afterBoot = false)
@@ -745,6 +754,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onPause() {
         activityResumed = false
+        VoiceCaptureService.lastActivityResumed = false
         super.onPause()
     }
 
@@ -767,6 +777,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == actionWakeOverlay) {
+            Log.i("NORYX-VOICE", "onNewIntent actionWakeOverlay activityResumed=$activityResumed")
             val label = intent.getStringExtra("wake_label") ?: "Hey NORYX"
             applyLockScreenWakeFlags(true)
             emitWakeOverlay(label)
@@ -976,10 +987,19 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun triggerWakeOverlay(label: String) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val canFullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            runCatching { manager.canUseFullScreenIntent() }.getOrDefault(false)
+        val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+        val isInteractive = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
+        Log.i(
+            "NORYX-VOICE",
+            "triggerWakeOverlay enter activityResumed=$activityResumed isInteractive=$isInteractive canOverlay=$canOverlay canFullScreen=$canFullScreen"
+        )
         runOnUiThread { applyLockScreenWakeFlags(true) }
         wakeScreenBriefly(4_000L)
         emitWakeOverlay(label)
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 wakeChannelId,
@@ -1003,8 +1023,6 @@ class MainActivity : FlutterFragmentActivity() {
             wakeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val canFullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
-            runCatching { manager.canUseFullScreenIntent() }.getOrDefault(false)
         val notification = NotificationCompat.Builder(this, wakeChannelId)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("NORYX awake")
@@ -1018,12 +1036,21 @@ class MainActivity : FlutterFragmentActivity() {
             .setContentIntent(pi)
             .build()
         manager.notify(wakeNotificationId, notification)
+        Log.i("NORYX-VOICE", "triggerWakeOverlay notifPosted id=$wakeNotificationId canFullScreen=$canFullScreen")
         if (!activityResumed) {
             VoiceCaptureService.updateArmedStatusNotification(this, "NORYX listening", label)
-            val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
-                runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
-            if (canOverlay || canFullScreen || (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true) {
-                runCatching { startActivity(wakeIntent) }
+            val isInteractiveNow = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
+            if (canOverlay || canFullScreen || isInteractiveNow) {
+                val res = runCatching { startActivity(wakeIntent) }
+                Log.i(
+                    "NORYX-VOICE",
+                    "triggerWakeOverlay startActivity attempted=true ok=${res.isSuccess} err=${res.exceptionOrNull()?.javaClass?.simpleName} canOverlay=$canOverlay canFullScreen=$canFullScreen isInteractive=$isInteractiveNow activityResumed=$activityResumed"
+                )
+            } else {
+                Log.i(
+                    "NORYX-VOICE",
+                    "triggerWakeOverlay startActivity attempted=false canOverlay=$canOverlay canFullScreen=$canFullScreen isInteractive=$isInteractiveNow activityResumed=$activityResumed"
+                )
             }
         }
     }
