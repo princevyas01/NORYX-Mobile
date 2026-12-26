@@ -201,7 +201,7 @@ const List<ModelCatalogEntry> kRecommendedRoleModels = [
     license: 'Apache-2.0 (k2-fsa/sherpa-onnx)',
     languages: 'English (open-vocabulary)',
     summary:
-        'Standard dynamic-shape INT8 streaming wake-word pack (~5.0 MiB installed, verified on sherpa-onnx 2.0.4). Auto-loads 12 "Hey NORYX" phonetic variants.',
+        'Standard dynamic-shape INT8 streaming wake-word pack (~5.0 MiB installed, verified on sherpa-onnx 2.0.4). Auto-loads 23 cold/blocked-nose robust "Hey NORYX" phonetic variants.',
     extractFileNames: [
       'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
       'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx',
@@ -461,3 +461,174 @@ const List<ModelCatalogEntry> kRecommendedRoleModels = [
 
 List<ModelCatalogEntry> catalogEntriesForRole(ModelRole role) =>
     kRecommendedRoleModels.where((entry) => entry.role == role).toList(growable: false);
+
+/// Local-only metadata for NORYX's custom finetuned artifacts (no remote URL).
+///
+/// Verified directly against `ml/trained_artifacts/SHA256SUMS.txt` and
+/// documented in `reports/FINETUNED_MODEL_REPORT.md`. These binaries are
+/// excluded from git via `.gitignore` and are NEVER silently downloaded or
+/// given placeholder URLs.
+///
+/// SECURITY BOUNDARY:
+/// - In 489-example OOD evaluation (`eval_after_sft_dpo.json`), the finetuned
+///   GGUF reported `call_confirmation_flag_rate = 0.9279` and
+///   `safety_refusal_rate = 0.8333` (both < 1.0).
+/// - NEVER trust `needs_confirmation: false` from model output. Confirmation
+///   and refusal gates MUST remain hard-enforced by `ActionSecurityService` and
+///   `ActionRouter`.
+const String kFinetunedLocalModelId = 'noryx-qwen2.5-0.5b-q4km-finetuned';
+const String kFinetunedLocalModelName =
+    'NORYX Qwen2.5 0.5B Finetuned (SFT+DPO, Q4_K_M)';
+const String kFinetunedLocalModelFileName = 'noryx-qwen2.5-0.5b-q4_k_m.gguf';
+const int kFinetunedLocalModelSizeBytes = 397813184;
+const String kFinetunedLocalModelSha256 =
+    '5809119d23f30f30a7254fe9f6dcb41b7dee2e51bb236048ec6a59dd9056e7b7';
+// Conservative estimate matching the stock Qwen2.5 0.5B Q4_K_M catalog entry.
+const int kFinetunedLocalModelEstimatedPeakRamBytes = 980 * 1024 * 1024;
+
+const String kFinetunedIntentOnnxId = 'noryx-intent-distilbert-int8';
+const String kFinetunedIntentOnnxName =
+    'NORYX Intent Classifier (DistilBERT Multilingual, INT8 ONNX)';
+const String kFinetunedIntentOnnxFileName = 'noryx_intent_int8.onnx';
+const int kFinetunedIntentOnnxSizeBytes = 135735083;
+const String kFinetunedIntentOnnxSha256 =
+    '16f14c84177a9d61b281465d0df9b9c7e23c25b67fbd5cd2522946ff1e9a9234';
+
+/// Metadata descriptor for a locally imported custom model artifact that has
+/// no remote download URL.
+class LocalCustomModelMetadata {
+  const LocalCustomModelMetadata({
+    required this.id,
+    required this.name,
+    required this.fileName,
+    required this.sizeBytes,
+    required this.sha256,
+    required this.format,
+    required this.languages,
+    required this.summary,
+    this.estimatedPeakRamBytes,
+  });
+
+  final String id;
+  final String name;
+  final String fileName;
+  final int sizeBytes;
+  final String sha256;
+  final ModelPackageFormat format;
+  final String languages;
+  final String summary;
+  final int? estimatedPeakRamBytes;
+}
+
+/// Verified locally-trained NORYX model artifacts (intentionally kept separate
+/// from [kRecommendedGgufModels] and [kRecommendedRoleModels] so no remote URL
+/// is fabricated).
+const List<LocalCustomModelMetadata> kLocalFinetunedModels = [
+  LocalCustomModelMetadata(
+    id: kFinetunedLocalModelId,
+    name: kFinetunedLocalModelName,
+    fileName: kFinetunedLocalModelFileName,
+    sizeBytes: kFinetunedLocalModelSizeBytes,
+    sha256: kFinetunedLocalModelSha256,
+    format: ModelPackageFormat.gguf,
+    languages:
+        'English · Hindi (Devanagari) · Hinglish · Marathi (Devanagari & Roman)',
+    estimatedPeakRamBytes: kFinetunedLocalModelEstimatedPeakRamBytes,
+    summary:
+        'Local-only import (no remote URL). 27-intent JSON router + UI-agent GGUF '
+        '(89.98% OOD acc, 0.8851 macro F1, 100% valid JSON; UI agent 99.06% action acc). '
+        'Safety & confirmation gates remain hard-enforced by ActionSecurityService.',
+  ),
+  LocalCustomModelMetadata(
+    id: kFinetunedIntentOnnxId,
+    name: kFinetunedIntentOnnxName,
+    fileName: kFinetunedIntentOnnxFileName,
+    sizeBytes: kFinetunedIntentOnnxSizeBytes,
+    sha256: kFinetunedIntentOnnxSha256,
+    format: ModelPackageFormat.singleFile,
+    languages:
+        'English · Hindi (Devanagari) · Hinglish · Marathi (Devanagari & Roman)',
+    summary:
+        'Local-only artifact (no remote URL, not auto-bundled in APK). '
+        'DistilBERT multilingual 27-intent INT8 ONNX classifier '
+        '(89.37% OOD acc, 0.8725 macro F1, T=0.7016).',
+  ),
+];
+
+/// Local-only metadata for bundled custom/upgraded English voice packs shipped
+/// inside the APK (intentionally kept separate from [kRecommendedRoleModels] so
+/// no remote URL is fabricated).
+class LocalBundledVoiceMetadata {
+  const LocalBundledVoiceMetadata({
+    required this.id,
+    required this.role,
+    required this.name,
+    required this.sizeBytes,
+    required this.license,
+    required this.languages,
+    required this.summary,
+  });
+
+  final String id;
+  final ModelRole role;
+  final String name;
+  final int sizeBytes;
+  final String license;
+  final String languages;
+  final String summary;
+}
+
+const String kBundledMoonshineBaseEnId = 'asr-moonshine-base-en-quantized';
+const String kBundledWhisperRobustEnId = 'asr-whisper-base-en-robust-int8';
+const String kBundledKokoroV1EnId = 'tts-kokoro-v1-en-int8';
+
+/// Retired bundled IDs replaced in bundleVersion `2026-12-26.1` (English-only upgrade).
+const Set<String> kRetiredBundledModelIds = <String>{
+  'asr-whisper-base-int8',
+  'tts-kokoro-en-int8',
+  'tts-piper-hi-rohan-int8',
+};
+
+const List<LocalBundledVoiceMetadata> kLocalBundledVoiceModels = [
+  LocalBundledVoiceMetadata(
+    id: kBundledMoonshineBaseEnId,
+    role: ModelRole.asr,
+    name: 'Moonshine Base EN (quantized, default)',
+    sizeBytes: 141300566,
+    license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
+    languages: 'English (variable-length, fast)',
+    summary:
+        'Default speech recognizer. 0.45% WER on clean speech, 441 ms mean CPU decode (RTF 0.10).',
+  ),
+  LocalBundledVoiceMetadata(
+    id: kBundledWhisperRobustEnId,
+    role: ModelRole.asr,
+    name: 'Whisper Base EN Cold/Noisy (int8)',
+    sizeBytes: 160597336,
+    license: 'MIT (OpenAI Whisper / sherpa-onnx)',
+    languages: 'English (cold / blocked-nose & noisy)',
+    summary:
+        'Optional Cold/Noisy mode finetuned on 3,120 noisy/congested clips (INT8 cold WER 20.36% vs 24.75% stock, 1,494 ms mean).',
+  ),
+  LocalBundledVoiceMetadata(
+    id: kBundledKokoroV1EnId,
+    role: ModelRole.tts,
+    name: 'Kokoro v1.0 EN (int8, natural)',
+    sizeBytes: 166353519,
+    license: 'Apache-2.0 (Kokoro / sherpa-onnx)',
+    languages: 'English (5 natural voices)',
+    summary:
+        'Default neural voice with espeak-ng-data, custom NORYX lexicon, af_heart (sid 3, 1.08×), and sentence-chunked playback.',
+  ),
+];
+
+List<LocalBundledVoiceMetadata> localBundledVoiceEntriesForRole(ModelRole role) =>
+    kLocalBundledVoiceModels.where((entry) => entry.role == role).toList(growable: false);
+
+/// Returns `true` when [fileName] (basename or path) matches the known local
+/// finetuned NORYX GGUF filename (`noryx-qwen2.5-0.5b-q4_k_m.gguf`).
+bool isKnownFinetunedLocalModelFile(String fileName) {
+  final normalized = fileName.replaceAll('\\', '/');
+  final leaf = normalized.split('/').last.toLowerCase();
+  return leaf == kFinetunedLocalModelFileName.toLowerCase();
+}
