@@ -578,37 +578,38 @@ class LocalBundledVoiceMetadata {
   final String summary;
 }
 
+const String kBundledDistilSmallEnId = 'asr-whisper-distil-small-en-int8';
 const String kBundledMoonshineBaseEnId = 'asr-moonshine-base-en-quantized';
-const String kBundledWhisperRobustEnId = 'asr-whisper-base-en-robust-int8';
 const String kBundledKokoroV1EnId = 'tts-kokoro-v1-en-int8';
 
-/// Retired bundled IDs replaced in bundleVersion `2026-12-26.1` (English-only upgrade).
+/// Retired bundled IDs replaced in `2026-12-26.1` / `2026-12-26.2`.
 const Set<String> kRetiredBundledModelIds = <String>{
   'asr-whisper-base-int8',
+  'asr-whisper-base-en-robust-int8',
   'tts-kokoro-en-int8',
   'tts-piper-hi-rohan-int8',
 };
 
 const List<LocalBundledVoiceMetadata> kLocalBundledVoiceModels = [
   LocalBundledVoiceMetadata(
-    id: kBundledMoonshineBaseEnId,
+    id: kBundledDistilSmallEnId,
     role: ModelRole.asr,
-    name: 'Moonshine Base EN (quantized, default)',
-    sizeBytes: 141300566,
-    license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
-    languages: 'English (variable-length, fast)',
+    name: 'Whisper Distil-Small EN (int8, accent default)',
+    sizeBytes: 298876082,
+    license: 'MIT (Hugging Face Distil-Whisper / OpenAI / sherpa-onnx)',
+    languages: 'English (real Indian / South-Asian accent + noisy)',
     summary:
-        'Default speech recognizer. 0.45% WER on clean speech, 441 ms mean CPU decode (RTF 0.10).',
+        'Default speech recognizer. Cuts real accent WER from 23.29% to 16.76% and noisy WER from 20.32% to 13.45% (4.33% clean, 11.27% overall).',
   ),
   LocalBundledVoiceMetadata(
-    id: kBundledWhisperRobustEnId,
+    id: kBundledMoonshineBaseEnId,
     role: ModelRole.asr,
-    name: 'Whisper Base EN Cold/Noisy (int8)',
-    sizeBytes: 160597336,
-    license: 'MIT (OpenAI Whisper / sherpa-onnx)',
-    languages: 'English (cold / blocked-nose & noisy)',
+    name: 'Moonshine Base EN (quantized, fast)',
+    sizeBytes: 141300566,
+    license: 'MIT (Useful Sensors Moonshine / sherpa-onnx)',
+    languages: 'English (fast clean speech)',
     summary:
-        'Optional Cold/Noisy mode finetuned on 3,120 noisy/congested clips (INT8 cold WER 20.36% vs 24.75% stock, 1,494 ms mean).',
+        'Optional fast clean-room mode (2.96% clean WER, 3.2× faster than Distil-Small, 23.29% real accent / 20.32% noisy).',
   ),
   LocalBundledVoiceMetadata(
     id: kBundledKokoroV1EnId,
@@ -618,7 +619,7 @@ const List<LocalBundledVoiceMetadata> kLocalBundledVoiceModels = [
     license: 'Apache-2.0 (Kokoro / sherpa-onnx)',
     languages: 'English (5 natural voices)',
     summary:
-        'Default neural voice with espeak-ng-data, custom NORYX lexicon, af_heart (sid 3, 1.08×), and sentence-chunked playback.',
+        'Default natural neural voice with espeak-ng-data, custom NORYX lexicon, af_heart (sid 3, 1.08×), and sentence-chunked playback.',
   ),
 ];
 
