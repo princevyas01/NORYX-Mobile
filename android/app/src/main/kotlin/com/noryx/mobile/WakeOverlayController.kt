@@ -93,8 +93,20 @@ class WakeOverlayController private constructor(context: Context) {
             updateBlock()
             return attached
         }
-        mainHandler.post(updateBlock)
-        return true
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result = false
+        mainHandler.post {
+            try {
+                updateBlock()
+                result = attached
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = runCatching {
+            latch.await(500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+        return if (completed) result else attached
     }
 
     fun hide() {
