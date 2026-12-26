@@ -84,7 +84,7 @@ class _WarmTtsWorker {
   Completer<({Uint8List pcm16, int sampleRate})>? _pendingSynth;
   String? _loadedKey;
   Timer? _idleTimer;
-  static const Duration _idleUnloadAfter = Duration(seconds: 180);
+  static const Duration _idleUnloadAfter = Duration(seconds: 35);
 
   bool get isLoaded => _isolate != null && _commands != null;
 
