@@ -52,7 +52,7 @@ Self-contained 8-cell notebook built specifically to fix the three failures from
 | --- | --- |
 | T4 crash: `RuntimeError: gemm BFloat16` on compute capability `< 8.0` | Explicit precision guard: `fp16` on T4 (`sm_75`), `bf16` only on L4/A100 (`sm_80+`), plus CUDA check after `pip install`. |
 | Whisper robust run (3,120 synthetic clips) regressed `libri_clean` (`4.48% -> 5.53%`, `6.13%` INT8) & `noisy_distant_room` (`7.58% -> 8.78%`, `9.78%` INT8) at `1,494 ms` vs Moonshine Base EN `441 ms` | Loads **real** Indian/accented English + neutral English + **real** background noise, keeps **`>= 50%` uncorrupted clean/real-accent clips**, uses strict **speaker-disjoint** splits, optional fresh upload of 30–60 personal phone clips, and enforces an **automatic promotion gate** (must improve real-accent WER AND keep clean WER regression `<= +0.5 pp`). |
-| Kokoro v1.0 INT8 TTS ran at `rtf_cpu 3.63–6.20` (`11.2 s` for `3.1 s` audio) after `piper_tts.train` exited with status `1` | Drops `piper_tts.train` completely; benchmarks 4 ready-to-use official `sherpa-onnx` VITS Piper EN voices on CPU and picks the fastest clear voice with `rtf_cpu < 0.35`. |
+| Kokoro v1.0 INT8 TTS ran at `rtf_cpu 3.63–6.20` (`11.2 s` for `3.1 s` audio) after `piper_tts.train` exited with status `1` | Drops `piper_tts.train` completely; benchmarks **Matcha-TTS + Vocos**, **Piper `-high`**, **KittenTTS**, **Piper `-medium`**, and **Kokoro v1.0 INT8 (`af_heart`)** side-by-side on CPU with inline audio players, ranking by naturalness tier first and fastest `rtf_cpu` as tie-breaker (`rtf_cpu < 0.45`). |
 
 **Does NOT touch** `ml/trained_artifacts/`, `noryx-qwen2.5-0.5b-q4_k_m.gguf`, `noryx_voice_models.zip`, or `noryx_robust_voice_models.zip`.
 
@@ -62,7 +62,9 @@ Self-contained 8-cell notebook built specifically to fix the three failures from
 
 CELL_1_CODE = r"""
 # Cell 1: Hardware detection, T4/L4/A100 precision guard, config & pinned installs
+import importlib.metadata
 import os
+from pathlib import Path
 import subprocess
 import sys
 import torch
@@ -106,20 +108,84 @@ print(
 print(f"PRECISION GUARD -> bf16={USE_BF16}, fp16={USE_FP16}, dtype={TORCH_DTYPE}")
 
 # --- User-editable pipeline configuration ---
+# Dataset scale knob:
+#   "auto"     -> "large" (~20k clips) on L4/A100 (>=22 GB VRAM), "standard" (~5k clips) on T4 (<22 GB)
+#   "standard" -> ~5,000 clips (~7-9 hrs), fast T4 baseline (~12-20 min)
+#   "large"    -> ~20,000 clips (~28-35 hrs), balanced L4/A100 (~30-50 min)
+#   "max"      -> ~50,000 clips (~70-85 hrs), A100/Pro+ High-RAM (~70-120 min)
+DATASET_SCALE = "auto"
+MOUNT_DRIVE = False                     # Set True on "large"/"max" to persist checkpoints to Google Drive
+
+RESOLVED_SCALE = (
+    ("large" if VRAM_GB >= 22 else "standard")
+    if DATASET_SCALE == "auto"
+    else DATASET_SCALE.lower().strip()
+)
+SCALE_PRESETS = {
+    "standard": {
+        "train_clips": 5000, "val_clips": 300,
+        "test_clean": 120, "test_accent": 120, "test_noisy": 120,
+        "noise_max": 150, "max_steps": 650,
+        "edacc_scan_mult": 10, "user_repeat": 3,
+        "use_extra_corpora": False,
+    },
+    "large": {
+        "train_clips": 20000, "val_clips": 600,
+        "test_clean": 200, "test_accent": 200, "test_noisy": 200,
+        "noise_max": 300, "max_steps": 1600,
+        "edacc_scan_mult": 25, "user_repeat": 4,
+        "use_extra_corpora": True,
+    },
+    "max": {
+        "train_clips": 50000, "val_clips": 1000,
+        "test_clean": 250, "test_accent": 250, "test_noisy": 250,
+        "noise_max": 500, "max_steps": 3000,
+        "edacc_scan_mult": 40, "user_repeat": 5,
+        "use_extra_corpora": True,
+    },
+}
+if RESOLVED_SCALE not in SCALE_PRESETS:
+    raise ValueError(f"DATASET_SCALE must be auto/standard/large/max (got {DATASET_SCALE!r})")
+SCALE_CFG = SCALE_PRESETS[RESOLVED_SCALE]
+
 WHISPER_ID = "openai/whisper-base.en"   # Switchable to "openai/whisper-small.en"
 WHISPER_TAG = "small.en" if "small" in WHISPER_ID else "base.en"
 USE_LORA = False                        # True = PEFT LoRA fine-tune (faster, lower drift); False = full fine-tune
-ENABLE_GRAD_CHECKPOINTING = (WHISPER_TAG == "small.en" and VRAM_GB < 20)
-MAX_TRAIN_CLIPS = 3600 if VRAM_GB >= 20 else 2400
-MAX_VAL_CLIPS = 240 if VRAM_GB >= 20 else 180
-TEST_CLEAN_CLIPS = 100
-TEST_ACCENT_CLIPS = 100
-TEST_NOISY_CLIPS = 100
+ENABLE_GRAD_CHECKPOINTING = (
+    (WHISPER_TAG == "small.en" and VRAM_GB < 20)
+    or (RESOLVED_SCALE == "max" and VRAM_GB < 40)
+)
+MAX_TRAIN_CLIPS = SCALE_CFG["train_clips"]
+MAX_VAL_CLIPS = SCALE_CFG["val_clips"]
+TEST_CLEAN_CLIPS = SCALE_CFG["test_clean"]
+TEST_ACCENT_CLIPS = SCALE_CFG["test_accent"]
+TEST_NOISY_CLIPS = SCALE_CFG["test_noisy"]
+NOISE_MAX_CLIPS = SCALE_CFG["noise_max"]
+USER_CLIP_REPEAT = SCALE_CFG["user_repeat"]
 CLEAN_KEEP_FRACTION = 0.58              # Hard minimum enforced later: >= 0.50 uncorrupted!
 LABEL_SMOOTHING = 0.05
 PROMOTION_MAX_CLEAN_REGRESSION = 0.005  # +0.5 percentage points max allowed clean WER drop
+FORCE_KOKORO_TTS = False                # Set True to force packing Kokoro v1.0 INT8 (af_heart) even if rtf_cpu > 0.60
+TTS_MAX_RTF_CPU = 0.45                  # Fast neural voice filter on Colab CPU
 
-# Optional HF token (from env or Colab Secrets) for gated corpora like IndicVoices / Common Voice
+# Auto-guard system RAM for huge in-memory float32 arrays (~0.32 MB/clip at 16kHz 5s)
+if RAM_GB > 0 and RAM_GB < 20 and MAX_TRAIN_CLIPS > 12000:
+    print(f"RAM GUARD: detected {RAM_GB:.1f} GB RAM -> capping MAX_TRAIN_CLIPS {MAX_TRAIN_CLIPS} -> 12000 (enable High-RAM for 20k-50k).")
+    MAX_TRAIN_CLIPS = 12000
+
+DRIVE_CKPT_ROOT = None
+if MOUNT_DRIVE:
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive")
+        DRIVE_CKPT_ROOT = Path("/content/drive/MyDrive/noryx_accent_ckpts")
+        DRIVE_CKPT_ROOT.mkdir(parents=True, exist_ok=True)
+        print(f"Google Drive mounted for checkpoint persistence: {DRIVE_CKPT_ROOT}")
+    except Exception as exc:
+        print(f"WARN: MOUNT_DRIVE failed ({exc}); falling back to local /content checkpoints.")
+        DRIVE_CKPT_ROOT = None
+
+# Optional HF token (from env or Colab Secrets) for gated corpora like Svarah / IndicVoices / Common Voice / L2-ARCTIC
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 if not HF_TOKEN:
     try:
@@ -149,18 +215,29 @@ print(f"HF_TOKEN detected: {'YES (gated datasets eligible)' if HF_TOKEN else 'NO
 
 import accelerate, datasets, huggingface_hub, jiwer, librosa, numpy, onnx, onnxruntime, peft, scipy, sherpa_onnx, soundfile, transformers
 
+def _pkg_ver(dist_name: str, mod=None) -> str:
+    if mod is not None:
+        v = getattr(mod, "__version__", None)
+        if v:
+            return str(v)
+    try:
+        return importlib.metadata.version(dist_name)
+    except Exception:
+        return "unknown"
+
 assert torch.cuda.is_available(), "CUDA torch broke during pip install! Restart runtime and re-run Cell 1."
 print(
-    f"Installed OK | torch={torch.__version__} (cuda={torch.version.cuda}) | "
-    f"transformers={transformers.__version__} | datasets={datasets.__version__} | "
-    f"peft={peft.__version__} | accelerate={accelerate.__version__} | "
-    f"jiwer={jiwer.__version__} | sherpa_onnx={sherpa_onnx.__version__} | "
-    f"ort={onnxruntime.__version__} | hf_hub={huggingface_hub.__version__}"
+    f"Installed OK | torch={_pkg_ver('torch', torch)} (cuda={torch.version.cuda}) | "
+    f"transformers={_pkg_ver('transformers', transformers)} | datasets={_pkg_ver('datasets', datasets)} | "
+    f"peft={_pkg_ver('peft', peft)} | accelerate={_pkg_ver('accelerate', accelerate)} | "
+    f"jiwer={_pkg_ver('jiwer', jiwer)} | sherpa_onnx={_pkg_ver('sherpa-onnx', sherpa_onnx)} | "
+    f"ort={_pkg_ver('onnxruntime', onnxruntime)} | hf_hub={_pkg_ver('huggingface-hub', huggingface_hub)}"
 )
 print(
-    f"Config -> WHISPER_ID={WHISPER_ID} | USE_LORA={USE_LORA} | "
-    f"grad_ckpt={ENABLE_GRAD_CHECKPOINTING} | train_cap={MAX_TRAIN_CLIPS} | "
-    f"clean_keep={CLEAN_KEEP_FRACTION:.2f}"
+    f"Config -> DATASET_SCALE={DATASET_SCALE} (resolved={RESOLVED_SCALE}) | "
+    f"WHISPER_ID={WHISPER_ID} | USE_LORA={USE_LORA} | grad_ckpt={ENABLE_GRAD_CHECKPOINTING} | "
+    f"train_cap={MAX_TRAIN_CLIPS} | val_cap={MAX_VAL_CLIPS} | noise_cap={NOISE_MAX_CLIPS} | "
+    f"user_repeat={USER_CLIP_REPEAT}x | clean_keep={CLEAN_KEEP_FRACTION:.2f} | mount_drive={MOUNT_DRIVE}"
 )
 """
 
@@ -379,13 +456,14 @@ def _pink_noise_fallback(n, rng):
     rms = float(np.sqrt(np.mean(pink ** 2))) + 1e-8
     return pink / rms
 
-def load_real_noise_bank(max_clips=120, target_sr=16000):
+def load_real_noise_bank(max_clips=150, target_sr=16000):
     bank = []
     sources = [
         ("voice-biomarkers/DEMAND-acoustic-noise", None, "train", "DEMAND"),
         ("FluidInference/musan", "noise", "train", "MUSAN_noise"),
         ("ashraq/esc50", None, "train", "ESC50"),
     ]
+    per_src_cap = max(50, int(np.ceil(max_clips / len(sources))))
     for repo, cfg, sp, tag in sources:
         if len(bank) >= max_clips:
             break
@@ -418,7 +496,7 @@ def load_real_noise_bank(max_clips=120, target_sr=16000):
                     continue
                 bank.append((arr / rms).astype(np.float32))
                 loaded += 1
-                if loaded >= 50 or len(bank) >= max_clips:
+                if loaded >= per_src_cap or len(bank) >= max_clips:
                     break
             print(f"  Noise source [{tag}] ({repo}): loaded {loaded} real noise clips")
         except Exception as exc:
@@ -494,6 +572,7 @@ def stream_speech(
     speaker_keys=("speaker_id", "speaker", "client_id"),
     is_accent=False,
     accent_filter_terms=None,
+    scan_cap_override=None,
     gated=False,
     token=None,
 ):
@@ -501,7 +580,7 @@ def stream_speech(
         print(f"  SKIP [gated, requires HF_TOKEN + accepted terms]: {repo} ({config}/{split})")
         return []
     items = []
-    scan_cap = limit * 10 if accent_filter_terms else limit * 3
+    scan_cap = scan_cap_override or (limit * SCALE_CFG["edacc_scan_mult"] if accent_filter_terms else limit * 3)
     scanned = 0
     try:
         kwargs = {"split": split, "streaming": True}
@@ -576,21 +655,35 @@ def split_by_speaker(items, fracs=(0.60, 0.15, 0.25), seed=42):
     te = [x for s in te_s for x in by_spk[s]]
     return tr, va, te
 
-print("\n=== Loading Real Background Noise Bank ===")
-noise_bank = load_real_noise_bank(max_clips=120, target_sr=16000)
+print(f"\n=== Loading Real Background Noise Bank (cap={NOISE_MAX_CLIPS}) ===")
+noise_bank = load_real_noise_bank(max_clips=NOISE_MAX_CLIPS, target_sr=16000)
 
-print("\n=== Loading Neutral Clean English (LibriSpeech) ===")
+print(f"\n=== Loading Neutral Clean & Diverse English (LibriSpeech, scale={RESOLVED_SCALE}) ===")
+neutral_cap = int(MAX_TRAIN_CLIPS * 0.55)
+libri_100_cap = int(neutral_cap * (0.45 if SCALE_CFG["use_extra_corpora"] else 1.0))
 libri_tr_raw = stream_speech(
     "openslr/librispeech_asr", "clean", "train.100", ["text"],
-    limit=int(MAX_TRAIN_CLIPS * 0.55), tag="libri_clean_tr", is_accent=False
+    limit=libri_100_cap, tag="libri_clean_100", is_accent=False
 )
+if SCALE_CFG["use_extra_corpora"]:
+    libri_360_cap = int(neutral_cap * 0.40)
+    libri_other_cap = max(0, neutral_cap - libri_100_cap - libri_360_cap)
+    libri_tr_raw += stream_speech(
+        "openslr/librispeech_asr", "clean", "train.360", ["text"],
+        limit=libri_360_cap, tag="libri_clean_360", is_accent=False
+    )
+    if libri_other_cap > 0:
+        libri_tr_raw += stream_speech(
+            "openslr/librispeech_asr", "other", "train.500", ["text"],
+            limit=libri_other_cap, tag="libri_other_500", is_accent=False
+        )
 libri_va_raw = stream_speech(
     "openslr/librispeech_asr", "clean", "validation", ["text"],
-    limit=max(120, MAX_VAL_CLIPS // 2), tag="libri_clean_va", is_accent=False
+    limit=max(160, MAX_VAL_CLIPS // 2), tag="libri_clean_va", is_accent=False
 )
 libri_te_raw = stream_speech(
     "openslr/librispeech_asr", "clean", "test", ["text"],
-    limit=max(TEST_CLEAN_CLIPS + TEST_NOISY_CLIPS, 220), tag="libri_clean_te", is_accent=False
+    limit=max(TEST_CLEAN_CLIPS + TEST_NOISY_CLIPS, 260), tag="libri_clean_te", is_accent=False
 )
 # Normalize LibriSpeech speaker namespace so train/val/test speaker IDs match for leak check
 for pool in (libri_tr_raw, libri_va_raw, libri_te_raw):
@@ -599,96 +692,128 @@ for pool in (libri_tr_raw, libri_va_raw, libri_te_raw):
 
 print("\n=== Loading Real Indian English & Accented English ===")
 accent_train_pool, accent_val_pool, accent_test_pool = [], [], []
+accent_budget = int(MAX_TRAIN_CLIPS * 0.55)
 
-# 1. Optional gated Indian English corpora (only attempted if HF_TOKEN is set)
+# 1. Optional gated Indian/accented English corpora (only attempted if HF_TOKEN is set)
+#    Status probed via HF API: ai4bharat/Svarah (gated=auto), ai4bharat/IndicVoices (gated=auto),
+#    MagicLuke/l2-arctic (gated=manual), mozilla-foundation/common_voice_17_0 (gated), KoelLabs/L2Arctic (gated).
 if HF_TOKEN:
+    sv_raw = stream_speech(
+        "ai4bharat/Svarah", None, "test", ["text", "transcription", "sentence"],
+        limit=min(2500, max(500, accent_budget // 5)), tag="svarah_en_in",
+        is_accent=True, gated=True, token=HF_TOKEN
+    )
+    if sv_raw:
+        str_, sva, ste = split_by_speaker(sv_raw, (0.65, 0.15, 0.20), seed=SEED)
+        accent_train_pool += str_; accent_val_pool += sva; accent_test_pool += ste
     iv_tr = stream_speech(
         "ai4bharat/IndicVoices", "english", "train", ["text", "normalized", "transcription"],
-        limit=400, tag="indicvoices_en", is_accent=True, gated=True, token=HF_TOKEN
+        limit=min(4000, max(600, accent_budget // 4)), tag="indicvoices_en",
+        is_accent=True, gated=True, token=HF_TOKEN
     )
     if iv_tr:
-        itr, iva, ite = split_by_speaker(iv_tr, (0.65, 0.15, 0.20), seed=SEED)
+        itr, iva, ite = split_by_speaker(iv_tr, (0.65, 0.15, 0.20), seed=SEED + 1)
         accent_train_pool += itr; accent_val_pool += iva; accent_test_pool += ite
     cv_tr = stream_speech(
         "mozilla-foundation/common_voice_17_0", "en", "train", ["sentence"],
-        limit=350, tag="cv17_en_in", is_accent=True, accent_filter_terms=SOUTH_ASIAN_TERMS,
+        limit=min(3000, max(450, accent_budget // 5)), tag="cv17_en_in",
+        is_accent=True, accent_filter_terms=SOUTH_ASIAN_TERMS,
         gated=True, token=HF_TOKEN
     )
     if cv_tr:
-        ctr, cva, cte = split_by_speaker(cv_tr, (0.65, 0.15, 0.20), seed=SEED + 1)
+        ctr, cva, cte = split_by_speaker(cv_tr, (0.65, 0.15, 0.20), seed=SEED + 2)
         accent_train_pool += ctr; accent_val_pool += cva; accent_test_pool += cte
+    for l2_repo, l2_tag in [("MagicLuke/l2-arctic", "l2_arctic_mirror"), ("KoelLabs/L2Arctic", "koellabs_l2")]:
+        l2_raw = stream_speech(
+            l2_repo, None, "train", ["text", "transcript", "sentence"],
+            limit=min(1500, max(300, accent_budget // 8)), tag=l2_tag,
+            is_accent=True, accent_filter_terms=SOUTH_ASIAN_TERMS,
+            gated=True, token=HF_TOKEN
+        )
+        if l2_raw:
+            ltr, lva, lte = split_by_speaker(l2_raw, (0.60, 0.15, 0.25), seed=SEED + 3)
+            accent_train_pool += ltr; accent_val_pool += lva; accent_test_pool += lte
+            break
 else:
-    print("  NOTE: Gated Indian English datasets (ai4bharat/IndicVoices, mozilla-foundation/common_voice_17_0, KoelLabs/L2Arctic) skipped — no HF_TOKEN.")
-    print("        Falling back automatically to public non-gated real Indian/accented English corpora!")
+    print("  NOTE: Gated corpora skipped (no HF_TOKEN): ai4bharat/Svarah (gated=auto), ai4bharat/IndicVoices (gated=auto),")
+    print("        MagicLuke/l2-arctic (gated=manual), mozilla-foundation/common_voice_17_0, KoelLabs/L2Arctic.")
+    print("        Streaming public non-gated real Indian/accented/diverse English corpora instead!")
 
 # 2. Non-gated Google FLEURS Indian English (en_in) — real Indian English with speaker_id
 fl_tr = stream_speech(
     "google/fleurs", "en_in", "train", ["transcription", "raw_transcription"],
-    limit=int(MAX_TRAIN_CLIPS * 0.45), tag="fleurs_en_in", is_accent=True
+    limit=min(3200, int(MAX_TRAIN_CLIPS * 0.45)), tag="fleurs_en_in", is_accent=True
 )
 fl_va = stream_speech(
     "google/fleurs", "en_in", "validation", ["transcription", "raw_transcription"],
-    limit=max(120, MAX_VAL_CLIPS // 2), tag="fleurs_en_in", is_accent=True
+    limit=max(160, MAX_VAL_CLIPS // 2), tag="fleurs_en_in", is_accent=True
 )
 fl_te = stream_speech(
     "google/fleurs", "en_in", "test", ["transcription", "raw_transcription"],
-    limit=max(TEST_ACCENT_CLIPS + 80, 180), tag="fleurs_en_in", is_accent=True
+    limit=max(TEST_ACCENT_CLIPS + 120, 220), tag="fleurs_en_in", is_accent=True
 )
 accent_train_pool += fl_tr
 accent_val_pool += fl_va
 accent_test_pool += fl_te
 
-# 3. Non-gated EdAcc (real international accented English conversations, South Asian L1 first)
+# 3. Non-gated EdAcc (real international accented English conversations, South Asian L1 well-sampled via raised scan_cap)
+ed_limit = 1200 if SCALE_CFG["use_extra_corpora"] else 350
+ed_scan_cap = 10000 if SCALE_CFG["use_extra_corpora"] else ed_limit * SCALE_CFG["edacc_scan_mult"]
 ed_val_raw = stream_speech(
     "edinburghcstr/edacc", None, "validation", ["text"],
-    limit=300, tag="edacc_south_asian", is_accent=True, accent_filter_terms=SOUTH_ASIAN_TERMS
+    limit=ed_limit, tag="edacc_south_asian", is_accent=True,
+    accent_filter_terms=SOUTH_ASIAN_TERMS, scan_cap_override=ed_scan_cap
 )
 ed_te_raw = stream_speech(
     "edinburghcstr/edacc", None, "test", ["text"],
-    limit=300, tag="edacc_south_asian", is_accent=True, accent_filter_terms=SOUTH_ASIAN_TERMS
+    limit=ed_limit, tag="edacc_south_asian", is_accent=True,
+    accent_filter_terms=SOUTH_ASIAN_TERMS, scan_cap_override=ed_scan_cap
 )
 ed_all = ed_val_raw + ed_te_raw
-if len(ed_all) < 60:
-    print("  NOTE: Few South-Asian-filtered EdAcc clips found; adding broader non-gated EdAcc international accents.")
-    ed_all += stream_speech("edinburghcstr/edacc", None, "validation", ["text"], limit=240, tag="edacc_intl", is_accent=True)
+if len(ed_all) < (400 if SCALE_CFG["use_extra_corpora"] else 80):
+    print("  NOTE: Adding broader non-gated EdAcc international accents to bolster accented volume.")
+    ed_all += stream_speech(
+        "edinburghcstr/edacc", None, "validation", ["text"],
+        limit=1500 if SCALE_CFG["use_extra_corpora"] else 300,
+        tag="edacc_intl", is_accent=True
+    )
 if ed_all:
-    # Normalize speaker IDs across EdAcc subsets & split strictly speaker-disjoint
     for it in ed_all:
         raw_s = it["speaker"].split(":", 1)[1]
         it["speaker"] = f"edacc:{raw_s}"
-    etr, eva, ete = split_by_speaker(ed_all, (0.60, 0.15, 0.25), seed=SEED + 2)
+    etr, eva, ete = split_by_speaker(ed_all, (0.60, 0.15, 0.25), seed=SEED + 4)
     accent_train_pool += etr
     accent_val_pool += eva
     accent_test_pool += ete
 
-# 4. Non-gated L2-ARCTIC mirror fallback (Hindi/non-native English) if needed
-if len(accent_train_pool) < 500 or len(accent_test_pool) < TEST_ACCENT_CLIPS:
-    l2_raw = stream_speech(
-        "MagicLuke/l2-arctic", None, "train", ["text", "transcript", "sentence"],
-        limit=300, tag="l2_arctic", is_accent=True, accent_filter_terms=SOUTH_ASIAN_TERMS
-    )
-    if len(l2_raw) < 40:
-        l2_raw = stream_speech(
-            "MagicLuke/l2-arctic", None, "train", ["text", "transcript", "sentence"],
-            limit=240, tag="l2_arctic_intl", is_accent=True
-        )
-    if l2_raw:
-        ltr, lva, lte = split_by_speaker(l2_raw, (0.60, 0.15, 0.25), seed=SEED + 3)
-        accent_train_pool += ltr
-        accent_val_pool += lva
-        accent_test_pool += lte
-
-# 5. VoxPopuli EN fallback only if total accented pool is still thin
-if len(accent_train_pool) < 400:
+# 4. Non-gated VoxPopuli EN (European/global accented English) — enabled in large/max or if pool thin
+if SCALE_CFG["use_extra_corpora"] or len(accent_train_pool) < int(accent_budget * 0.55):
+    vp_cap = int(MAX_TRAIN_CLIPS * (0.28 if RESOLVED_SCALE == "max" else 0.22))
     vp_raw = stream_speech(
         "facebook/voxpopuli", "en", "train", ["normalized_text", "raw_text"],
-        limit=400, tag="voxpopuli_en", is_accent=True
+        limit=vp_cap, tag="voxpopuli_en", is_accent=True
     )
     if vp_raw:
-        vtr, vva, vte = split_by_speaker(vp_raw, (0.65, 0.15, 0.20), seed=SEED + 4)
+        vtr, vva, vte = split_by_speaker(vp_raw, (0.75, 0.10, 0.15), seed=SEED + 5)
         accent_train_pool += vtr
         accent_val_pool += vva
         accent_test_pool += vte
+
+# 5. Non-gated MLCommons People's Speech (diverse real-world conversational English) in large/max or fallback
+if SCALE_CFG["use_extra_corpora"] or len(accent_train_pool) + len(libri_tr_raw) < int(MAX_TRAIN_CLIPS * 0.85):
+    ps_cap = max(1200, MAX_TRAIN_CLIPS - len(accent_train_pool) - len(libri_tr_raw))
+    ps_cfg = "clean" if RESOLVED_SCALE == "max" else "microset"
+    ps_raw = stream_speech(
+        "MLCommons/peoples_speech", ps_cfg, "train", ["text"],
+        limit=ps_cap, tag=f"peoples_speech_{ps_cfg}", is_accent=False
+    )
+    if not ps_raw and ps_cfg == "microset":
+        ps_raw = stream_speech(
+            "MLCommons/peoples_speech", "clean", "train", ["text"],
+            limit=ps_cap, tag="peoples_speech_clean", is_accent=False
+        )
+    if ps_raw:
+        libri_tr_raw += ps_raw
 
 # --- Enforce STRICT speaker-disjoint splits across train / val / test ---
 rng_py.shuffle(libri_te_raw)
@@ -715,21 +840,24 @@ blocked_speakers = test_speakers | val_speakers
 train_clean_pool = [it for it in libri_tr_raw if it["speaker"] not in blocked_speakers]
 train_accent_pool = [it for it in accent_train_pool if it["speaker"] not in blocked_speakers]
 
-# Add optional personal user clips cleanly (train upsampled gently at most 2x to avoid overfitting)
-if user_clips["train"]:
-    train_accent_pool = train_accent_pool + (user_clips["train"] * 2)
+# Add optional personal user clips cleanly (upweighted 3x-5x by scale so 30-60 clips move the needle!)
+user_train_repeated = user_clips["train"] * USER_CLIP_REPEAT if user_clips["train"] else []
 if user_clips["val"]:
     val_items = val_items + user_clips["val"]
 user_holdout_items = list(user_clips["user_holdout"])
 
 # Balance training mix ~50% real-accent / ~50% neutral clean (capped at MAX_TRAIN_CLIPS)
+# Personal user clips are ALWAYS kept inside the mix (never dropped by shuffle truncation!).
 rng_py.shuffle(train_clean_pool)
 rng_py.shuffle(train_accent_pool)
-target_accent = min(len(train_accent_pool), MAX_TRAIN_CLIPS // 2)
-target_clean = min(len(train_clean_pool), MAX_TRAIN_CLIPS - target_accent)
-if target_accent + target_clean < MAX_TRAIN_CLIPS and len(train_accent_pool) > target_accent:
-    target_accent = min(len(train_accent_pool), MAX_TRAIN_CLIPS - target_clean)
-train_raw_items = train_clean_pool[:target_clean] + train_accent_pool[:target_accent]
+pub_budget = max(0, MAX_TRAIN_CLIPS - len(user_train_repeated))
+target_accent = min(len(train_accent_pool), pub_budget // 2)
+target_clean = min(len(train_clean_pool), pub_budget - target_accent)
+if target_accent + target_clean < pub_budget and len(train_accent_pool) > target_accent:
+    target_accent = min(len(train_accent_pool), pub_budget - target_clean)
+elif target_accent + target_clean < pub_budget and len(train_clean_pool) > target_clean:
+    target_clean = min(len(train_clean_pool), pub_budget - target_accent)
+train_raw_items = train_clean_pool[:target_clean] + train_accent_pool[:target_accent] + user_train_repeated
 rng_py.shuffle(train_raw_items)
 
 # Safety assertions (ignore synthetic user_owner:0 only between user train/val/holdout, which are utterance-disjoint by user metadata)
@@ -807,19 +935,44 @@ def _count_sources(items):
         d[it["source"]] += 1
     return dict(sorted(d.items()))
 
+def _hours_by_source(items):
+    d = defaultdict(float)
+    for it in items:
+        d[it["source"]] += float(it.get("duration", 0.0)) / 3600.0
+    return {k: round(v, 2) for k, v in sorted(d.items())}
+
+def _total_hours(items):
+    return round(sum(float(it.get("duration", 0.0)) for it in items) / 3600.0, 2)
+
+# Clean HF streaming cache/temp dirs so Colab disk never fills up on large/max runs
+import gc, shutil
+hf_tmp_cache = Path.home() / ".cache" / "huggingface" / "datasets"
+if hf_tmp_cache.exists():
+    shutil.rmtree(hf_tmp_cache, ignore_errors=True)
+gc.collect()
+disk_free_gb = round(shutil.disk_usage("/content").free / (1024 ** 3), 1)
+
 DATASET_SUMMARY = {
+    "dataset_scale_requested": DATASET_SCALE,
+    "dataset_scale_resolved": RESOLVED_SCALE,
     "noise_clips_real": len(noise_bank),
     "clean_keep_fraction_actual": round(actual_clean_frac, 4),
     "aug_mode_counts": {m: aug_modes.count(m) for m in ("clean", "real_noise", "distant_room", "mild_congestion")},
     "train_total": len(train_raw_items),
+    "train_hours": _total_hours(train_raw_items),
     "train_sources": _count_sources(train_raw_items),
+    "train_source_hours": _hours_by_source(train_raw_items),
     "val_total": len(val_items),
+    "val_hours": _total_hours(val_items),
     "val_sources": _count_sources(val_items),
     "eval_counts": {k: len(v) for k, v in EVAL_SPLITS.items()},
+    "eval_hours": {k: _total_hours(v) for k, v in EVAL_SPLITS.items()},
     "eval_sources": {k: _count_sources(v) for k, v in EVAL_SPLITS.items()},
     "speaker_counts_public": {"train": len(pub_tr_spk), "val": len(pub_va_spk), "test": len(pub_te_spk)},
     "speaker_disjoint_verified": True,
+    "user_clip_repeat_factor": USER_CLIP_REPEAT if user_clips["train"] else 0,
     "user_upload": user_upload_info,
+    "disk_free_gb_after_load": disk_free_gb,
 }
 print("\n=== DATASET & SPEAKER-DISJOINT SPLIT SUMMARY ===")
 print(json.dumps(DATASET_SUMMARY, indent=2))
@@ -939,6 +1092,13 @@ def _stage_files(files_to_copy, out_dir: Path) -> Path:
         shutil.copy2(fp, out_dir / fp.name)
     return out_dir
 
+def _cleanup_download(raw_dir: Path) -> None:
+    tar_p = raw_dir.parent / (raw_dir.name + ".tar.bz2")
+    if tar_p.exists():
+        tar_p.unlink(missing_ok=True)
+    if raw_dir.exists():
+        shutil.rmtree(raw_dir, ignore_errors=True)
+
 def bench_moonshine_baseline(label: str, url: str):
     if not hasattr(sherpa_onnx.OfflineRecognizer, "from_moonshine_v2"):
         print(f"  SKIP {label}: installed sherpa-onnx lacks from_moonshine_v2.")
@@ -948,6 +1108,7 @@ def bench_moonshine_baseline(label: str, url: str):
     dec = next(raw_d.rglob("decoder_model_merged.ort"), None) or next(raw_d.rglob("*decoder*.onnx"))
     tok = next(raw_d.rglob("tokens.txt"))
     staged = _stage_files([enc, dec, tok], BASELINE_DIR / label)
+    _cleanup_download(raw_d)
     rec = sherpa_onnx.OfflineRecognizer.from_moonshine_v2(
         encoder=str(staged / enc.name),
         decoder=str(staged / dec.name),
@@ -1005,6 +1166,7 @@ def bench_hf_whisper_int8(label: str, hf_repo: str, export_fallback_tag: str = "
         raise FileNotFoundError(f"Could not obtain INT8 ONNX files for {label}")
 
     staged = _stage_files([enc, dec, tok], BASELINE_DIR / label)
+    _cleanup_download(dl_dir)
     rec = sherpa_onnx.OfflineRecognizer.from_whisper(
         encoder=str(staged / enc.name),
         decoder=str(staged / dec.name),
@@ -1024,26 +1186,41 @@ def bench_sense_voice(label: str):
         return
     raw_d = BASELINE_DIR / f"raw_{label}"
     model_f = tok_f = None
-    try:
+    # Prefer the compact 2025-09-09 int8 tarball (~158 MiB) before HF mirror or legacy 1.05 GB tarball
+    for sv_url, sv_tag in [
+        ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2", "int8-2025-09-09 (~158 MiB)"),
+    ]:
+        try:
+            _download_tar_bz2(sv_url, raw_d)
+            model_f = next(raw_d.rglob("model.int8.onnx"), None)
+            tok_f = next(raw_d.rglob("tokens.txt"), None)
+            if model_f and tok_f:
+                print(f"  Loaded SenseVoice {sv_tag}")
+                break
+        except Exception as exc:
+            print(f"  NOTE: SenseVoice {sv_tag} unavailable ({str(exc)[:120]}); trying HF mirror...")
+    if model_f is None or tok_f is None:
+        try:
+            snapshot_download(
+                repo_id="csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+                local_dir=str(raw_d),
+                allow_patterns=["model.int8.onnx", "tokens.txt"],
+            )
+            model_f = next(raw_d.rglob("model.int8.onnx"), None)
+            tok_f = next(raw_d.rglob("tokens.txt"), None)
+        except Exception as exc:
+            print(f"  NOTE: SenseVoice HF mirror unavailable ({str(exc)[:120]}); trying legacy 1.05 GB tarball...")
+    if model_f is None or tok_f is None:
         _download_tar_bz2(
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2",
             raw_d,
         )
         model_f = next(raw_d.rglob("model.int8.onnx"), None)
         tok_f = next(raw_d.rglob("tokens.txt"), None)
-    except Exception as exc:
-        print(f"  NOTE: SenseVoice GitHub tarball unavailable ({str(exc)[:120]}); trying HF mirror...")
-    if model_f is None or tok_f is None:
-        snapshot_download(
-            repo_id="csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
-            local_dir=str(raw_d),
-            allow_patterns=["model.int8.onnx", "tokens.txt"],
-        )
-        model_f = next(raw_d.rglob("model.int8.onnx"), None)
-        tok_f = next(raw_d.rglob("tokens.txt"), None)
     if not (model_f and tok_f):
         raise FileNotFoundError("Missing model.int8.onnx or tokens.txt for SenseVoice-Small")
     staged = _stage_files([model_f, tok_f], BASELINE_DIR / label)
+    _cleanup_download(raw_d)
     rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=str(staged / model_f.name),
         tokens=str(staged / tok_f.name),
@@ -1103,6 +1280,7 @@ import gc
 import inspect
 import json
 import math
+import shutil
 from dataclasses import dataclass
 from typing import Any
 import jiwer
@@ -1242,20 +1420,22 @@ grad_accum = max(1, 32 // train_bs)
 eff_bs = train_bs * grad_accum
 num_epochs = 4
 steps_per_epoch = max(1, math.ceil(len(train_ds) / eff_bs))
-max_steps = min(650 if WHISPER_TAG == "small.en" else 500, steps_per_epoch * num_epochs)
-eval_steps = max(50, min(100, steps_per_epoch // 2 if steps_per_epoch >= 100 else steps_per_epoch))
+max_steps = min(SCALE_CFG["max_steps"], steps_per_epoch * num_epochs)
+eval_steps = max(50, min(200 if RESOLVED_SCALE != "standard" else 100, steps_per_epoch // 2 if steps_per_epoch >= 100 else steps_per_epoch))
 warmup_steps = max(10, int(max_steps * 0.10))
 lr = 1e-4 if USE_LORA else (5e-6 if WHISPER_TAG == "small.en" else 8e-6)
+ckpt_dir = (DRIVE_CKPT_ROOT / RUN_TAG) if DRIVE_CKPT_ROOT is not None else (WORK / "ckpt_whisper_accent")
+ckpt_dir.mkdir(parents=True, exist_ok=True)
 
 print(
-    f"Training plan -> model={WHISPER_ID} | lora={USE_LORA} | bs={train_bs}x{grad_accum}={eff_bs} | "
+    f"Training plan -> scale={RESOLVED_SCALE} | model={WHISPER_ID} | lora={USE_LORA} | bs={train_bs}x{grad_accum}={eff_bs} | "
     f"lr={lr} | max_steps={max_steps} | eval_steps={eval_steps} | warmup={warmup_steps} | "
-    f"label_smoothing={LABEL_SMOOTHING} | fp16={USE_FP16} bf16={USE_BF16} | grad_ckpt={ENABLE_GRAD_CHECKPOINTING}"
+    f"label_smoothing={LABEL_SMOOTHING} | fp16={USE_FP16} bf16={USE_BF16} | grad_ckpt={ENABLE_GRAD_CHECKPOINTING} | ckpt_dir={ckpt_dir}"
 )
 
 wa_params = inspect.signature(Seq2SeqTrainingArguments.__init__).parameters
 w_kw = dict(
-    output_dir=str(WORK / "ckpt_whisper_accent"),
+    output_dir=str(ckpt_dir),
     per_device_train_batch_size=train_bs,
     gradient_accumulation_steps=grad_accum,
     learning_rate=lr,
@@ -1303,7 +1483,25 @@ if "processing_class" in wt_params:
 else:
     wt_kw["tokenizer"] = fe_w
 
-trainer = Seq2SeqTrainer(**wt_kw)
+from transformers.models.whisper.modeling_whisper import shift_tokens_right
+
+class WhisperSeq2SeqTrainer(Seq2SeqTrainer):
+    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
+        if (
+            self.label_smoother is not None
+            and "labels" in inputs
+            and "decoder_input_ids" not in inputs
+        ):
+            cfg = model.module.config if hasattr(model, "module") else model.config
+            inputs = dict(inputs)
+            inputs["decoder_input_ids"] = shift_tokens_right(
+                inputs["labels"],
+                cfg.pad_token_id,
+                cfg.decoder_start_token_id,
+            )
+        return super().compute_loss(model, inputs, return_outputs=return_outputs, **kwargs)
+
+trainer = WhisperSeq2SeqTrainer(**wt_kw)
 train_result = trainer.train()
 print("Training finished:", {k: round(v, 4) if isinstance(v, float) else v for k, v in train_result.metrics.items()})
 
@@ -1332,6 +1530,8 @@ TRAINING_META = {
     "grad_checkpointing": ENABLE_GRAD_CHECKPOINTING,
 }
 del trainer
+if DRIVE_CKPT_ROOT is None and ckpt_dir.exists():
+    shutil.rmtree(ckpt_dir, ignore_errors=True)  # free intermediate checkpoints once merged model is saved
 gc.collect()
 torch.cuda.empty_cache()
 print("Saved merged HF checkpoint ->", FT_HF_DIR)
@@ -1586,10 +1786,16 @@ print("\nPROMOTION GATE DECISION:", EVAL_ACCENT_ASR["promotion_gate"]["explanati
 
 
 CELL_7_CODE = r"""
-# Cell 7: Fast Offline English Neural TTS Benchmark (NO piper_tts.train!)
-# Downloads 4 official ready-to-use sherpa-onnx VITS Piper EN voices, benchmarks
-# synth_sec, audio_sec, rtf_cpu, and size on 5 representative NORYX replies,
-# verifies every WAV duration > 0.5s, and selects the fastest voice with rtf_cpu < 0.35.
+# Cell 7: Most-Natural Fast Offline English Neural TTS Benchmark (NO piper_tts.train!)
+# All URLs HTTP-200 verified against k2-fsa/sherpa-onnx releases:
+#   - Tier 3 (highest prosody): Matcha-TTS (matcha-icefall-en_US-ljspeech + vocos-22khz-univ),
+#                               Kokoro v1.0 INT8 reference (af_heart, sid=3; skipped from pack if rtf>0.60 unless FORCE_KOKORO_TTS=True)
+#   - Tier 2 (high-clarity neural): Piper -high (ryan-high, lessac-high, cori-high),
+#                                   KittenTTS (kitten-mini-en-v0_1-fp16, kitten-nano-en-v0_2-fp16)
+#   - Tier 1 (fast reliable): Piper -medium (libritts_r-medium, hfc_female-medium, alba-medium, amy-medium)
+# Renders inline audio players for every voice, validates 5 NORYX replies (>0.5s & non-silent RMS),
+# filters fast neural voices with rtf_cpu < TTS_MAX_RTF_CPU (0.45), and ranks by naturalness tier
+# first and fastest rtf_cpu as tie-breaker.
 import json
 import shutil
 import tarfile
@@ -1607,11 +1813,23 @@ TTS_WINNER_OUT = OUT / "tts_winner"
 for d in (TTS_WORK, TTS_SAMPLES):
     d.mkdir(parents=True, exist_ok=True)
 
-PIPER_VOICES = [
-    ("en_US-lessac-medium", "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium.tar.bz2", 0),
-    ("en_US-amy-medium", "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-medium.tar.bz2", 0),
-    ("en_US-libritts_r-medium", "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-libritts_r-medium.tar.bz2", 0),
-    ("en_GB-alba-medium", "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-alba-medium.tar.bz2", 0),
+VOCOS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
+SHARED_ESPEAK_TAR = TTS_WORK / "espeak-ng-data.tar.bz2"
+SHARED_ESPEAK_DIR = TTS_WORK / "shared_espeak"
+
+# (name, kind, naturalness_tier, url, sid, approx_archive_mib)
+TTS_CANDIDATES = [
+    ("matcha-icefall-en_US-ljspeech", "matcha", 3, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-en_US-ljspeech.tar.bz2", 0, 73.2),
+    ("en_US-lessac-high", "vits_piper", 2, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-high.tar.bz2", 0, 110.2),
+    ("en_US-ryan-high", "vits_piper", 2, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ryan-high.tar.bz2", 0, 110.3),
+    ("en_GB-cori-high", "vits_piper", 2, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-cori-high.tar.bz2", 0, 110.2),
+    ("kitten-mini-en-v0_1-fp16", "kitten", 2, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-mini-en-v0_1-fp16.tar.bz2", 0, 149.4),
+    ("kitten-nano-en-v0_2-fp16", "kitten", 2, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kitten-nano-en-v0_2-fp16.tar.bz2", 0, 25.4),
+    ("en_US-libritts_r-medium", "vits_piper", 1, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-libritts_r-medium.tar.bz2", 0, 78.2),
+    ("en_US-hfc_female-medium", "vits_piper", 1, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-hfc_female-medium.tar.bz2", 0, 64.1),
+    ("en_GB-alba-medium", "vits_piper", 1, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-alba-medium.tar.bz2", 0, 64.1),
+    ("en_US-amy-medium", "vits_piper", 1, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-medium.tar.bz2", 0, 64.1),
+    ("kokoro-v1_0-int8-af_heart", "kokoro_ref", 3, "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2", 3, 126.2),
 ]
 
 NORYX_REPLIES = [
@@ -1621,9 +1839,6 @@ NORYX_REPLIES = [
     "Your battery is at sixty eight percent, which should easily last through the next five hours.",
     "Sure thing. I saved that note under your work list and I will remind you before your meeting.",
 ]
-
-SHARED_ESPEAK_TAR = TTS_WORK / "espeak-ng-data.tar.bz2"
-SHARED_ESPEAK_DIR = TTS_WORK / "shared_espeak"
 
 def _ensure_shared_espeak() -> Path:
     if not SHARED_ESPEAK_TAR.exists():
@@ -1637,50 +1852,134 @@ def _ensure_shared_espeak() -> Path:
             tf.extractall(SHARED_ESPEAK_DIR)
     return next(p for p in SHARED_ESPEAK_DIR.rglob("espeak-ng-data") if p.is_dir())
 
-tts_results = []
-tts_dirs = {}
+def _ensure_vocos() -> Path:
+    vp = TTS_WORK / "vocos-22khz-univ.onnx"
+    if not vp.exists():
+        print("Downloading vocos-22khz-univ.onnx (51.4 MiB)...")
+        urllib.request.urlretrieve(VOCOS_URL, vp)
+    return vp
 
-for voice_name, url, sid in PIPER_VOICES:
-    tar_p = TTS_WORK / f"vits-piper-{voice_name}.tar.bz2"
-    ext_d = TTS_WORK / voice_name
-    try:
-        if not tar_p.exists():
-            print(f"Downloading {voice_name}...")
-            urllib.request.urlretrieve(url, tar_p)
-        if not ext_d.exists():
-            ext_d.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(tar_p, "r:bz2") as tf:
-                tf.extractall(ext_d)
+def _download_extract(name: str, url: str) -> Path:
+    tar_p = TTS_WORK / f"{name}.tar.bz2"
+    ext_d = TTS_WORK / name
+    if not tar_p.exists():
+        print(f"Downloading {name}...")
+        urllib.request.urlretrieve(url, tar_p)
+    if not ext_d.exists():
+        ext_d.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar_p, "r:bz2") as tf:
+            tf.extractall(ext_d)
+    tar_p.unlink(missing_ok=True)
+    return ext_d
 
-        onnx_cands = sorted(ext_d.rglob("*.onnx"))
-        if not onnx_cands:
-            raise FileNotFoundError(f"No .onnx model found in {ext_d}")
-        model_f = onnx_cands[0]
-        tokens_f = next(ext_d.rglob("tokens.txt"), None)
-        if tokens_f is None:
-            raise FileNotFoundError(f"No tokens.txt found in {ext_d}")
-        cfg_f = next(ext_d.rglob("*.onnx.json"), None)
-        espeak_d = next((p for p in ext_d.rglob("espeak-ng-data") if p.is_dir()), None) or _ensure_shared_espeak()
+def _build_tts_engine(kind: str, ext_d: Path):
+    espeak_d = next((p for p in ext_d.rglob("espeak-ng-data") if p.is_dir()), None) or _ensure_shared_espeak()
+    tokens_f = next(ext_d.rglob("tokens.txt"), None)
+    if tokens_f is None:
+        raise FileNotFoundError(f"No tokens.txt found in {ext_d}")
 
-        tts = sherpa_onnx.OfflineTts(
-            sherpa_onnx.OfflineTtsConfig(
-                model=sherpa_onnx.OfflineTtsModelConfig(
-                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                        model=str(model_f),
-                        tokens=str(tokens_f),
-                        data_dir=str(espeak_d),
-                    ),
-                    num_threads=BENCH_THREADS,
-                    provider="cpu",
-                )
-            )
+    if kind == "matcha":
+        acoustic_f = next(iter(sorted(ext_d.rglob("model-steps-*.onnx"))), None) or next(iter(sorted(ext_d.rglob("*.onnx"))), None)
+        if acoustic_f is None:
+            raise FileNotFoundError(f"No Matcha acoustic ONNX in {ext_d}")
+        vocoder_f = _ensure_vocos()
+        lex_f = next(iter(list(ext_d.rglob("lexicon.txt")) + list(ext_d.rglob("*lexicon*en*.txt"))), None)
+        m_cfg = sherpa_onnx.OfflineTtsModelConfig(
+            matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
+                acoustic_model=str(acoustic_f),
+                vocoder=str(vocoder_f),
+                tokens=str(tokens_f),
+                data_dir=str(espeak_d),
+                lexicon=str(lex_f) if lex_f else "",
+            ),
+            num_threads=BENCH_THREADS,
+            provider="cpu",
         )
-        # Short warmup so ORT arena initialization does not skew first utterance latency
+        assets = {"acoustic": acoustic_f, "vocoder": vocoder_f, "tokens": tokens_f, "lexicon": lex_f, "espeak": espeak_d}
+    elif kind == "kitten":
+        if not hasattr(sherpa_onnx, "OfflineTtsKittenModelConfig"):
+            raise RuntimeError("Installed sherpa-onnx lacks OfflineTtsKittenModelConfig")
+        model_f = next(iter(sorted(ext_d.rglob("*.onnx"))), None)
+        voices_f = next(ext_d.rglob("voices.bin"), None)
+        if not (model_f and voices_f):
+            raise FileNotFoundError(f"Missing Kitten ONNX or voices.bin in {ext_d}")
+        m_cfg = sherpa_onnx.OfflineTtsModelConfig(
+            kitten=sherpa_onnx.OfflineTtsKittenModelConfig(
+                model=str(model_f),
+                voices=str(voices_f),
+                tokens=str(tokens_f),
+                data_dir=str(espeak_d),
+            ),
+            num_threads=BENCH_THREADS,
+            provider="cpu",
+        )
+        assets = {"model": model_f, "voices": voices_f, "tokens": tokens_f, "espeak": espeak_d}
+    elif kind == "kokoro_ref":
+        model_f = next(ext_d.rglob("model.int8.onnx"), None) or next(iter(sorted(ext_d.rglob("*.onnx"))), None)
+        voices_f = next(ext_d.rglob("voices.bin"), None)
+        lex_us = next(iter(list(ext_d.rglob("lexicon-us-en.txt")) + list(ext_d.rglob("lexicon-en-us.txt"))), None)
+        lex_gb = next(ext_d.rglob("lexicon-gb-en.txt"), None)
+        if not (model_f and voices_f):
+            raise FileNotFoundError(f"Missing Kokoro ONNX or voices.bin in {ext_d}")
+        m_cfg = sherpa_onnx.OfflineTtsModelConfig(
+            kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                model=str(model_f),
+                voices=str(voices_f),
+                tokens=str(tokens_f),
+                data_dir=str(espeak_d),
+                lexicon=str(lex_us) if lex_us else "",
+            ),
+            num_threads=BENCH_THREADS,
+            provider="cpu",
+        )
+        assets = {"model": model_f, "voices": voices_f, "tokens": tokens_f, "lexicon_us": lex_us, "lexicon_gb": lex_gb, "espeak": espeak_d}
+    else:
+        model_f = next(iter(sorted(ext_d.rglob("*.onnx"))), None)
+        if model_f is None:
+            raise FileNotFoundError(f"No VITS Piper ONNX found in {ext_d}")
+        cfg_f = next(ext_d.rglob("*.onnx.json"), None)
+        m_cfg = sherpa_onnx.OfflineTtsModelConfig(
+            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                model=str(model_f),
+                tokens=str(tokens_f),
+                data_dir=str(espeak_d),
+            ),
+            num_threads=BENCH_THREADS,
+            provider="cpu",
+        )
+        assets = {"model": model_f, "tokens": tokens_f, "cfg": cfg_f, "espeak": espeak_d}
+
+    tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=m_cfg))
+    return tts, assets
+
+def _assets_size_mib(assets: dict) -> float:
+    total = 0
+    for k, val in assets.items():
+        if val is None:
+            continue
+        if k == "espeak":
+            total += sum(p.stat().st_size for p in val.rglob("*") if p.is_file())
+        elif val.exists():
+            total += val.stat().st_size
+    return round(total / (1024 * 1024), 2)
+
+tts_results = []
+tts_assets_map = {}
+
+print(f"=== Benchmarking {len(TTS_CANDIDATES)} Natural Neural English TTS Voices (threads={BENCH_THREADS}) ===")
+print(f"Target fast filter: rtf_cpu < {TTS_MAX_RTF_CPU} | FORCE_KOKORO_TTS={FORCE_KOKORO_TTS}\n")
+
+for voice_name, kind, tier, url, sid, _est_mb in TTS_CANDIDATES:
+    try:
+        ext_d = _download_extract(voice_name, url)
+        tts, assets = _build_tts_engine(kind, ext_d)
+        # Warmup once so ORT arena setup does not skew first reply latency
         _ = tts.generate("Ready.", sid=sid, speed=1.0)
 
         utter_stats = []
         tot_synth, tot_audio = 0.0, 0.0
         all_ok = True
+        sp_wav = TTS_SAMPLES / f"{voice_name}_sample.wav"
         for i, text in enumerate(NORYX_REPLIES):
             t0 = time.perf_counter()
             aud = tts.generate(text, sid=sid, speed=1.0)
@@ -1701,20 +2000,18 @@ for voice_name, url, sid in PIPER_VOICES:
                 "rms": round(rms, 5),
             })
             if i == 0:
-                sp_wav = TTS_SAMPLES / f"{voice_name}_sample.wav"
                 sf.write(str(sp_wav), samples, sr)
 
-        model_mib = model_f.stat().st_size / (1024 * 1024)
-        pack_mib = (
-            model_f.stat().st_size
-            + tokens_f.stat().st_size
-            + (cfg_f.stat().st_size if cfg_f else 0)
-            + sum(p.stat().st_size for p in espeak_d.rglob("*") if p.is_file())
-        ) / (1024 * 1024)
         rtf_mean = tot_synth / max(tot_audio, 1e-6)
-        min_dur = min(u["audio_sec"] for u in utter_stats)
+        pack_mib = _assets_size_mib(assets)
+        skip_pack_reason = ""
+        if kind == "kokoro_ref" and rtf_mean > 0.60 and not FORCE_KOKORO_TTS:
+            skip_pack_reason = f"Kokoro reference rtf_cpu={rtf_mean:.2f} > 0.60 (set FORCE_KOKORO_TTS=True to force-pack)"
+
         rec = {
             "voice": voice_name,
+            "kind": kind,
+            "naturalness_tier": tier,
             "sid": sid,
             "num_speakers": int(getattr(tts, "num_speakers", 1)),
             "sample_rate": int(getattr(tts, "sample_rate", 22050)),
@@ -1722,78 +2019,86 @@ for voice_name, url, sid in PIPER_VOICES:
             "total_audio_sec": round(tot_audio, 3),
             "mean_synth_sec": round(tot_synth / len(NORYX_REPLIES), 3),
             "mean_audio_sec": round(tot_audio / len(NORYX_REPLIES), 3),
-            "min_audio_sec": round(min_dur, 3),
+            "min_audio_sec": round(min(u["audio_sec"] for u in utter_stats), 3),
             "rtf_cpu": round(rtf_mean, 4),
-            "meets_rtf_target_0_35": bool(rtf_mean < 0.35),
+            "meets_rtf_target": bool(rtf_mean < TTS_MAX_RTF_CPU),
             "all_wavs_valid_gt_0_5s": bool(all_ok),
-            "model_size_mib": round(model_mib, 2),
-            "package_size_mib": round(pack_mib, 2),
+            "eligible_to_pack": bool(all_ok and not skip_pack_reason),
+            "skip_pack_reason": skip_pack_reason,
+            "size_mib": pack_mib,
             "utterances": utter_stats,
         }
         tts_results.append(rec)
-        tts_dirs[voice_name] = {
-            "model": model_f,
-            "tokens": tokens_f,
-            "cfg": cfg_f,
-            "espeak": espeak_d,
-            "sample": TTS_SAMPLES / f"{voice_name}_sample.wav",
-        }
+        tts_assets_map[voice_name] = assets
+        note = f" [REF ONLY: {skip_pack_reason}]" if skip_pack_reason else ""
         print(
-            f"  [{voice_name:24s}] RTF={rec['rtf_cpu']:.4f} | "
-            f"synth={rec['total_synth_sec']:.2f}s / audio={rec['total_audio_sec']:.2f}s | "
-            f"min_dur={rec['min_audio_sec']:.2f}s | valid={rec['all_wavs_valid_gt_0_5s']} | "
-            f"pack={rec['package_size_mib']:.1f}MiB"
+            f"  [T{tier} | {voice_name:29s}] RTF={rec['rtf_cpu']:.4f} | "
+            f"synth={rec['total_synth_sec']:5.2f}s / audio={rec['total_audio_sec']:5.2f}s | "
+            f"size={pack_mib:5.1f}MiB | valid={rec['all_wavs_valid_gt_0_5s']}{note}"
         )
-        display(IPAudio(str(TTS_SAMPLES / f"{voice_name}_sample.wav")))
+        display(IPAudio(str(sp_wav)))
         del tts
     except Exception as exc:
-        print(f"  WARN: TTS voice {voice_name} failed: {exc}")
+        print(f"  WARN: TTS voice {voice_name} ({kind}) failed: {str(exc)[:180]}")
 
-valid_voices = [r for r in tts_results if r["all_wavs_valid_gt_0_5s"]]
-if not valid_voices:
-    raise RuntimeError("No valid Piper EN TTS voice passed the >0.5s audio sanity check!")
+valid_packable = [r for r in tts_results if r["eligible_to_pack"]]
+if not valid_packable:
+    valid_any = [r for r in tts_results if r["all_wavs_valid_gt_0_5s"]]
+    if not valid_any:
+        raise RuntimeError("No valid neural EN TTS voice passed the >0.5s audio sanity check!")
+    valid_packable = valid_any
 
-fast_voices = [r for r in valid_voices if r["rtf_cpu"] < 0.35]
-if fast_voices:
-    TTS_WINNER = min(fast_voices, key=lambda r: (r["rtf_cpu"], r["package_size_mib"]))
+fast_packable = [r for r in valid_packable if r["rtf_cpu"] < TTS_MAX_RTF_CPU]
+if FORCE_KOKORO_TTS and any(r["kind"] == "kokoro_ref" and r["all_wavs_valid_gt_0_5s"] for r in tts_results):
+    TTS_WINNER = next(r for r in tts_results if r["kind"] == "kokoro_ref" and r["all_wavs_valid_gt_0_5s"])
+    tts_reason = f"FORCE_KOKORO_TTS=True: packed Kokoro v1.0 INT8 af_heart (rtf_cpu={TTS_WINNER['rtf_cpu']:.4f}, size={TTS_WINNER['size_mib']:.1f} MiB)."
+elif fast_packable:
+    # Rank by naturalness tier DESC (Matcha/Kokoro T3 > Piper-high/Kitten T2 > Piper-medium T1), then fastest rtf_cpu ASC
+    TTS_WINNER = min(fast_packable, key=lambda r: (-r["naturalness_tier"], r["rtf_cpu"], r["size_mib"]))
     tts_reason = (
-        f"Selected {TTS_WINNER['voice']} (rtf_cpu={TTS_WINNER['rtf_cpu']:.4f} < 0.35, "
-        f"package={TTS_WINNER['package_size_mib']:.1f} MiB, all 5 WAVs > 0.5s). "
-        "~10-20x faster than prior Kokoro v1.0 INT8 (rtf_cpu 3.63-6.20)."
+        f"Selected T{TTS_WINNER['naturalness_tier']} {TTS_WINNER['voice']} ({TTS_WINNER['kind']}, "
+        f"rtf_cpu={TTS_WINNER['rtf_cpu']:.4f} < {TTS_MAX_RTF_CPU}, size={TTS_WINNER['size_mib']:.1f} MiB, all 5 WAVs > 0.5s). "
+        "Listen to the inline audio players above to compare prosody against Kokoro v1.0 af_heart."
     )
 else:
-    TTS_WINNER = min(valid_voices, key=lambda r: (r["rtf_cpu"], r["package_size_mib"]))
+    TTS_WINNER = min(valid_packable, key=lambda r: (r["rtf_cpu"], -r["naturalness_tier"], r["size_mib"]))
     tts_reason = (
-        f"WARN: No voice hit rtf_cpu < 0.35 on this CPU; selected fastest valid voice "
-        f"{TTS_WINNER['voice']} (rtf_cpu={TTS_WINNER['rtf_cpu']:.4f}, package={TTS_WINNER['package_size_mib']:.1f} MiB)."
+        f"WARN: No eligible voice met rtf_cpu < {TTS_MAX_RTF_CPU} on this CPU; selected fastest valid voice "
+        f"{TTS_WINNER['voice']} (T{TTS_WINNER['naturalness_tier']}, rtf_cpu={TTS_WINNER['rtf_cpu']:.4f}, size={TTS_WINNER['size_mib']:.1f} MiB)."
     )
 
 # Stage winning TTS cleanly
 if TTS_WINNER_OUT.exists():
     shutil.rmtree(TTS_WINNER_OUT)
 TTS_WINNER_OUT.mkdir(parents=True, exist_ok=True)
-winfo = tts_dirs[TTS_WINNER["voice"]]
-shutil.copy2(winfo["model"], TTS_WINNER_OUT / winfo["model"].name)
-shutil.copy2(winfo["tokens"], TTS_WINNER_OUT / "tokens.txt")
-if winfo["cfg"] is not None:
-    shutil.copy2(winfo["cfg"], TTS_WINNER_OUT / winfo["cfg"].name)
-shutil.copytree(winfo["espeak"], TTS_WINNER_OUT / "espeak-ng-data")
+winfo = tts_assets_map[TTS_WINNER["voice"]]
+copied_files = {}
+for key, val in winfo.items():
+    if val is None:
+        continue
+    if key == "espeak":
+        shutil.copytree(val, TTS_WINNER_OUT / "espeak-ng-data")
+        copied_files["data_dir"] = "espeak-ng-data"
+    else:
+        shutil.copy2(val, TTS_WINNER_OUT / val.name)
+        copied_files[key] = val.name
 (TTS_WINNER_OUT / "model_meta.json").write_text(
     json.dumps({
         "voice": TTS_WINNER["voice"],
+        "kind": TTS_WINNER["kind"],
+        "naturalness_tier": TTS_WINNER["naturalness_tier"],
         "sid": TTS_WINNER["sid"],
-        "model_file": winfo["model"].name,
-        "tokens_file": "tokens.txt",
-        "data_dir": "espeak-ng-data",
         "sample_rate": TTS_WINNER["sample_rate"],
         "rtf_cpu": TTS_WINNER["rtf_cpu"],
+        "files": copied_files,
     }, indent=2),
     encoding="utf-8",
 )
 
 EVAL_FAST_TTS = {
     "previous_kokoro_v1_int8_ref_rtf_cpu": "3.63-6.20",
-    "target_rtf_cpu": 0.35,
+    "target_rtf_cpu": TTS_MAX_RTF_CPU,
+    "force_kokoro_tts": bool(FORCE_KOKORO_TTS),
     "bench_threads": BENCH_THREADS,
     "sentences": NORYX_REPLIES,
     "results": tts_results,
@@ -1801,7 +2106,16 @@ EVAL_FAST_TTS = {
     "selection_reason": tts_reason,
 }
 (OUT / "eval_fast_tts.json").write_text(json.dumps(EVAL_FAST_TTS, indent=2), encoding="utf-8")
-print("\nFAST TTS DECISION:", tts_reason)
+
+print("\n=== NATURAL NEURAL TTS LEADERBOARD (tier desc, rtf asc) ===")
+for r in sorted(tts_results, key=lambda x: (-x["naturalness_tier"], x["rtf_cpu"])):
+    mark = " <-- WINNER" if r["voice"] == TTS_WINNER["voice"] else ""
+    print(f"  T{r['naturalness_tier']} | {r['voice']:29s} | {r['kind']:10s} | RTF={r['rtf_cpu']:.4f} | size={r['size_mib']:5.1f}MiB | pack={r['eligible_to_pack']}{mark}")
+
+# Clean temporary TTS candidate downloads & tarballs after staging winner
+shutil.rmtree(TTS_WORK, ignore_errors=True)
+print(f"\nCleaned TTS download cache; free disk on /content: {shutil.disk_usage('/content').free / (1024**3):.1f} GB")
+print("FAST TTS DECISION:", tts_reason)
 """
 
 
