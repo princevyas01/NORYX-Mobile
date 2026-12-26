@@ -173,15 +173,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _speakNowInline() async {
-    final res = await NoryxVoiceAssistantService.instance.captureAndRunChatVoiceTurn();
-    if (mounted && res.transcript.isEmpty && res.reply == 'Already processing a voice turn.') {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Still finishing the previous voice turn…')),
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final voice = NoryxVoiceAssistantService.instance;
@@ -362,19 +353,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         label: Text(text),
                       );
                     },
-                  ),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: voice.isCapturingPtt,
-                    builder: (_, capturing, _) => FilledButton.tonalIcon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: capturing ? NoryxTheme.solarSoft : Colors.white12,
-                        foregroundColor: capturing ? NoryxTheme.ink : NoryxTheme.solarGold,
-                        side: const BorderSide(color: Colors.white24),
-                      ),
-                      onPressed: capturing ? null : _speakNowInline,
-                      icon: Icon(capturing ? Icons.hearing : Icons.record_voice_over, size: 18),
-                      label: Text(capturing ? 'Listening…' : 'Speak now'),
-                    ),
                   ),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
