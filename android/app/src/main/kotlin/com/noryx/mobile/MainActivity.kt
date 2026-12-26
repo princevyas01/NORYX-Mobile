@@ -3,6 +3,7 @@ package com.noryx.mobile
 import android.Manifest
 import android.app.ActivityManager
 import android.app.AlarmManager
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -472,6 +473,12 @@ class MainActivity : FlutterFragmentActivity() {
         val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (keyguard?.isKeyguardLocked == true) {
+            // Never bypass Android Keyguard; briefly wake the display so the OS
+            // Telecom call screen can appear normally if policy allows it.
+            wakeScreenBriefly(4_000L)
+        }
         startActivity(intent)
         result.success(null)
     }
@@ -855,8 +862,26 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
 
+    private fun wakeScreenBriefly(durationMs: Long) {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (!powerManager.isInteractive) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                val screenWake = powerManager.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "noryx:WakeOverlayScreen",
+                )
+                screenWake.setReferenceCounted(false)
+                screenWake.acquire(durationMs)
+            }
+        }
+    }
+
     private fun triggerWakeOverlay(label: String) {
         runOnUiThread { applyLockScreenWakeFlags(true) }
+        wakeScreenBriefly(4_000L)
         emitWakeOverlay(label)
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -882,6 +907,8 @@ class MainActivity : FlutterFragmentActivity() {
             wakeIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val canFullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            runCatching { manager.canUseFullScreenIntent() }.getOrDefault(false)
         val notification = NotificationCompat.Builder(this, wakeChannelId)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("NORYX awake")
@@ -889,16 +916,19 @@ class MainActivity : FlutterFragmentActivity() {
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setTimeoutAfter(12_000L)
             .setFullScreenIntent(pi, true)
             .setContentIntent(pi)
             .build()
         manager.notify(wakeNotificationId, notification)
-        if (!activityResumed) {
+        if (!activityResumed && (canFullScreen || (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true)) {
             runCatching { startActivity(wakeIntent) }
         }
     }
 
     private fun dismissWakeOverlay() {
+        pendingWakeLabel = null
         runOnUiThread { applyLockScreenWakeFlags(false) }
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(wakeNotificationId)
