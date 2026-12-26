@@ -109,7 +109,7 @@ class _WarmTtsWorker {
     _pendingSynth = completer;
     cmd.send({'type': 'synth', 'text': text, 'speed': speed, 'sid': sid});
     try {
-      return await completer.future.timeout(const Duration(seconds: 30));
+      return await completer.future.timeout(const Duration(seconds: 18));
     } finally {
       _pendingSynth = null;
       _idleTimer?.cancel();
@@ -186,7 +186,7 @@ class _WarmTtsWorker {
       onExit: events.sendPort,
       debugName: 'NORYX-TTS',
     );
-    await _ready!.future.timeout(const Duration(seconds: 25));
+    await _ready!.future.timeout(const Duration(seconds: 15));
   }
 
   Future<void> unload() async {
@@ -232,7 +232,7 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
               dataDir: dataDir,
               lexicon: args['lexicon']! as String,
             ),
-            numThreads: 4,
+            numThreads: 2,
             provider: 'cpu',
           )
         : sherpa.OfflineTtsModelConfig(
@@ -242,7 +242,7 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
               dataDir: dataDir,
               lexicon: args['lexicon']! as String,
             ),
-            numThreads: 4,
+            numThreads: 2,
             provider: 'cpu',
           );
     tts = sherpa.OfflineTts(sherpa.OfflineTtsConfig(model: modelConfig));
@@ -280,14 +280,16 @@ Future<void> _ttsWorkerMain(Map<String, Object?> args) async {
   }
 }
 
-/// Real offline English neural TTS service for NORYX Mobile.
+/// Real offline English TTS service for NORYX Mobile.
 ///
-/// Primary: warm sherpa-onnx 2.0.4 **Kokoro v1.0 INT8** (`af_heart`, sid=3,
-/// speed=1.08, `espeak-ng-data` + pack `lexicon-us-en.txt`) with 4 CPU threads,
-/// sentence-chunked overlapped synthesis/playback, and 60s idle unload.
+/// Default (Fast Offline Device Voice): strictly offline Android `TextToSpeech`
+/// (`!isNetworkConnectionRequired` voices ONLY — never cloud/network voices) so
+/// replies begin in ~0.15-0.3s without CPU heat from neural synthesis.
 ///
-/// Fallback: strictly offline Android `TextToSpeech` (`!isNetworkConnectionRequired`
-/// voices ONLY — never cloud/network voices).
+/// Optional Studio mode / fallback: warm sherpa-onnx 2.0.4 **Kokoro v1.0 INT8**
+/// (`af_heart`, sid=3, speed=1.08, `espeak-ng-data` + pack `lexicon-us-en.txt`)
+/// with 2 CPU threads, sentence-chunked overlapped synthesis/playback, tightened
+/// timeouts, and 60s idle unload.
 class NoryxTtsService {
   NoryxTtsService._();
   static final instance = NoryxTtsService._();
@@ -301,7 +303,9 @@ class NoryxTtsService {
   final _WarmTtsWorker _worker = _WarmTtsWorker();
   final ValueNotifier<bool> voiceRepliesEnabled = ValueNotifier<bool>(true);
   final ValueNotifier<bool> useOfflineDeviceFallback = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> fastDeviceTts = ValueNotifier<bool>(true);
   final ValueNotifier<int> kokoroSpeakerId = ValueNotifier<int>(defaultKokoroSpeakerId);
+  final ValueNotifier<int> lastSynthMs = ValueNotifier<int>(0);
   final ValueNotifier<String> activeEngineLabel = ValueNotifier<String>('Ready (offline)');
   final ValueNotifier<String?> lastError = ValueNotifier<String?>(null);
   final ValueNotifier<bool> isSpeaking = ValueNotifier<bool>(false);
@@ -321,6 +325,11 @@ class NoryxTtsService {
       kokoroSpeakerId.value = await LocalRuntimePreferences.instance.readKokoroSpeakerId();
     } catch (_) {
       kokoroSpeakerId.value = defaultKokoroSpeakerId;
+    }
+    try {
+      fastDeviceTts.value = await LocalRuntimePreferences.instance.readFastDeviceTts();
+    } catch (_) {
+      fastDeviceTts.value = true;
     }
   }
 
@@ -498,14 +507,54 @@ class NoryxTtsService {
     }
     final useSpeed = speed ?? defaultSpeechSpeed;
     final gen = ++_speakGeneration;
+    final speakWatch = Stopwatch()..start();
     isSpeaking.value = true;
     lastError.value = null;
     try {
       await loadVoicePreferences();
+      final preferFastDevice = await LocalRuntimePreferences.instance
+          .readFastDeviceTts()
+          .catchError((_) => fastDeviceTts.value);
+      fastDeviceTts.value = preferFastDevice;
       final hasDevanagari = _containsDevanagari(text);
       String? neuralError;
+      var triedDeviceTts = false;
 
-      // 1. Try warm sherpa-onnx neural TTS (Kokoro v1.0 English-only primary)
+      Future<TtsSpeakResult?> tryOfflineDeviceTts() async {
+        if (!useOfflineDeviceFallback.value) return null;
+        triedDeviceTts = true;
+        try {
+          final ok = await _bridge
+              .speakOfflineSystemTts(
+                text: text,
+                langTag: hasDevanagari ? 'hi-IN' : 'en-US',
+                speed: useSpeed,
+              )
+              .timeout(const Duration(seconds: 15), onTimeout: () => false);
+          if (ok) {
+            const label = 'Device Offline Voice';
+            activeEngineLabel.value = label;
+            if (neuralError != null) lastError.value = neuralError;
+            return TtsSpeakResult(spoken: true, engineLabel: label, error: neuralError);
+          }
+        } catch (e) {
+          neuralError = neuralError ?? 'Device offline TTS failed: $e';
+        }
+        return null;
+      }
+
+      // 1. Fast Offline Device Voice default: strictly offline Android TextToSpeech
+      //    (!isNetworkConnectionRequired ONLY) so replies begin in ~0.15-0.3s.
+      if (preferFastDevice) {
+        final fastResult = await tryOfflineDeviceTts();
+        if (fastResult != null) return fastResult;
+        if (gen != _speakGeneration) {
+          return const TtsSpeakResult(spoken: false, engineLabel: 'Cancelled');
+        }
+      }
+
+      // 2. Studio quality mode (or fallback if device offline TTS fails):
+      //    warm sherpa-onnx neural TTS (Kokoro v1.0 English-only, numThreads=2).
       if (!hasDevanagari) {
         final desc = await _findTtsModel();
         if (desc != null) {
@@ -581,25 +630,11 @@ class NoryxTtsService {
         return const TtsSpeakResult(spoken: false, engineLabel: 'Cancelled');
       }
 
-      // 2. Strictly offline Android TextToSpeech fallback (!isNetworkConnectionRequired ONLY)
-      if (useOfflineDeviceFallback.value) {
-        try {
-          final ok = await _bridge
-              .speakOfflineSystemTts(
-                text: text,
-                langTag: hasDevanagari ? 'hi-IN' : 'en-US',
-                speed: useSpeed,
-              )
-              .timeout(const Duration(seconds: 15), onTimeout: () => false);
-          if (ok) {
-            const label = 'Device Offline Voice';
-            activeEngineLabel.value = label;
-            if (neuralError != null) lastError.value = neuralError;
-            return TtsSpeakResult(spoken: true, engineLabel: label, error: neuralError);
-          }
-        } catch (e) {
-          neuralError = neuralError ?? 'Device offline TTS failed: $e';
-        }
+      // 3. Strictly offline Android TextToSpeech fallback when Studio mode fails
+      //    (!isNetworkConnectionRequired ONLY).
+      if (!triedDeviceTts) {
+        final fallbackResult = await tryOfflineDeviceTts();
+        if (fallbackResult != null) return fallbackResult;
       }
 
       final msg = neuralError ?? 'No offline TTS voice available. Restore Kokoro v1.0 in Model Manager.';
@@ -607,7 +642,9 @@ class NoryxTtsService {
       activeEngineLabel.value = 'Voice unavailable';
       return TtsSpeakResult(spoken: false, engineLabel: 'Unavailable', error: msg);
     } finally {
+      speakWatch.stop();
       if (gen == _speakGeneration) {
+        lastSynthMs.value = speakWatch.elapsedMilliseconds;
         isSpeaking.value = false;
       }
     }
