@@ -118,6 +118,25 @@ class _WakeOverlayScreenState extends State<WakeOverlayScreen> {
                         style: const TextStyle(color: NoryxTheme.solarGold, fontSize: 13, height: 1.4),
                       ),
               ),
+              ValueListenableBuilder<String>(
+                valueListenable: voice.lastPerfSummary,
+                builder: (_, perf, _) => perf.isEmpty
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          perf,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 10,
+                            letterSpacing: 0.2,
+                          ),
+                        ),
+                      ),
+              ),
               ValueListenableBuilder<PendingVoiceCall?>(
                 valueListenable: voice.pendingCall,
                 builder: (_, call, _) {
