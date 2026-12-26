@@ -90,6 +90,7 @@ class LocalRuntimePreferences {
   static const _gpuKey = 'local_runtime_gpu_mode';
   static const _selectedModelKey = 'local_runtime_selected_model_path';
   static const _kokoroSpeakerIdKey = 'local_runtime_kokoro_speaker_id';
+  static const _handsFreeQuickCallKey = 'local_runtime_hands_free_quick_call';
   static const Set<int> validKokoroSpeakerIds = {2, 3, 9, 16, 26};
   static const int defaultKokoroSpeakerId = 3; // af_heart
 
@@ -101,6 +102,7 @@ class LocalRuntimePreferences {
   bool _selectedModelLoaded = false;
   final Map<ModelRole, String?> _cachedRoleModels = {};
   int? _cachedKokoroSpeakerId;
+  bool? _cachedHandsFreeQuickCall;
 
   /// Last non-fatal storage recovery warning (shown transparently in Model Manager).
   String? lastStorageWarning;
@@ -111,6 +113,7 @@ class LocalRuntimePreferences {
     _selectedModelLoaded = false;
     _cachedRoleModels.clear();
     _cachedKokoroSpeakerId = null;
+    _cachedHandsFreeQuickCall = null;
   }
 
   Future<String?> _safeRead(String key) async {
@@ -257,6 +260,23 @@ class LocalRuntimePreferences {
     final safe = validKokoroSpeakerIds.contains(sid) ? sid : defaultKokoroSpeakerId;
     await _safeWrite(_kokoroSpeakerIdKey, '$safe');
     _cachedKokoroSpeakerId = safe;
+  }
+
+  /// Whether unique in-app Quick Contacts with direct calling allowed skip the
+  /// OK / Yes confirmation prompt when invoked via the interactive UI/voice path.
+  Future<bool> readHandsFreeQuickCall({bool forceRefresh = false}) async {
+    if (!forceRefresh && _cachedHandsFreeQuickCall != null) {
+      return _cachedHandsFreeQuickCall!;
+    }
+    final raw = (await _safeRead(_handsFreeQuickCallKey))?.trim().toLowerCase();
+    final enabled = raw == null || raw.isEmpty ? true : raw == 'true';
+    _cachedHandsFreeQuickCall = enabled;
+    return enabled;
+  }
+
+  Future<void> saveHandsFreeQuickCall(bool enabled) async {
+    await _safeWrite(_handsFreeQuickCallKey, enabled ? 'true' : 'false');
+    _cachedHandsFreeQuickCall = enabled;
   }
 
   /// Drops cached values so tests or manual refreshes re-read from storage.
