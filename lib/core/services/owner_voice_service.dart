@@ -69,6 +69,7 @@ class _WarmSpeakerWorker {
   ReceivePort? _events;
   StreamSubscription<Object?>? _eventSub;
   Completer<void>? _ready;
+  Completer<void>? _exited;
   Completer<Float32List>? _pending;
   String? _loadedPath;
   Timer? _idleTimer;
@@ -105,8 +106,10 @@ class _WarmSpeakerWorker {
     final events = ReceivePort();
     _events = events;
     _ready = Completer<void>();
+    _exited = Completer<void>();
     _eventSub = events.listen((msg) {
       if (msg == null) {
+        if (!(_exited?.isCompleted ?? true)) _exited!.complete();
         if (!(_ready?.isCompleted ?? true)) {
           _ready!.completeError(StateError('Speaker isolate exited unexpectedly.'));
         }
@@ -160,14 +163,26 @@ class _WarmSpeakerWorker {
     _idleTimer?.cancel();
     _idleTimer = null;
     final cmd = _commands;
+    final iso = _isolate;
+    final exited = _exited;
     _commands = null;
     _loadedPath = null;
-    if (cmd != null) {
-      try { cmd.send('stop'); } catch (_) {}
-    }
-    final iso = _isolate;
     _isolate = null;
-    if (iso != null) iso.kill(priority: Isolate.immediate);
+    if (iso != null) {
+      if (cmd != null) {
+        try { cmd.send('stop'); } catch (_) {}
+      }
+      if (exited != null && !exited.isCompleted) {
+        try {
+          await exited.future.timeout(const Duration(seconds: 4));
+        } on TimeoutException {
+          iso.kill(priority: Isolate.immediate);
+          try {
+            await exited.future.timeout(const Duration(seconds: 2));
+          } catch (_) {}
+        }
+      }
+    }
     await _eventSub?.cancel();
     _eventSub = null;
     _events?.close();
@@ -177,6 +192,7 @@ class _WarmSpeakerWorker {
     }
     _pending = null;
     _ready = null;
+    _exited = null;
   }
 }
 
