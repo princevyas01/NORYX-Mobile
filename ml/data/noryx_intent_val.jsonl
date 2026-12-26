@@ -1,0 +1,164 @@
+{"id": "val_00015", "text": "Launch canva", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00051", "text": "Send a message to Grandma via Telegram: Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00124", "text": "Find my fee receipt", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00017", "text": "Queue up Calm Down on SpinWave", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00079", "text": "Find my note about lab coat", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00108", "text": "List my reminders", "intent": "list_reminders", "label_id": 8, "language": "en", "category": "standard"}
+{"id": "val_00035", "text": "Dial Uncle", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00072", "text": "Look up lab coat in my notes", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00123", "text": "Where is my parking pass?", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00006", "text": "Start ajio", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00193", "text": "Pull up security", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00011", "text": "Mind opening mx player?", "intent": "open_app", "label_id": 0, "language": "en_casual", "category": "standard"}
+{"id": "val_00128", "text": "Forget that I'm allergic to peanuts", "intent": "memory_manage", "label_id": 10, "language": "en", "category": "standard"}
+{"id": "val_00118", "text": "Search my documents for fee receipt", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00059", "text": "Save a note that pay electricity bill before Monday", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00025", "text": "Start playing Daylight", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00004", "text": "Go to cred", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00139", "text": "List recent emails about interview", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00053", "text": "Message Arjun on Messages saying Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00032", "text": "Ring Arjun for me", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00189", "text": "Open tethering", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00071", "text": "Show notes mentioning lamp bulb", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00192", "text": "Go to privacy settings", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00114", "text": "Show all pending reminders", "intent": "list_reminders", "label_id": 8, "language": "en", "category": "standard"}
+{"id": "val_00156", "text": "Check with Gemini: help outline a technical presentation", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00016", "text": "Take me to canva", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00075", "text": "Check my notes for electricity bill", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00009", "text": "makemytrip, open it", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00021", "text": "Queue up Shayad on SpinWave", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00087", "text": "Remove the electricity bill note", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00152", "text": "Send this question to Gemini: explain Docker volumes clearly", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00188", "text": "Go to hotspot", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00144", "text": "Draft an email about interview", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00013", "text": "Switch to practo", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00041", "text": "Ring Olivia for me", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00062", "text": "Write a note saying change desk lamp bulb", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00112", "text": "Do I have any reminders today?", "intent": "list_reminders", "label_id": 8, "language": "en", "category": "standard"}
+{"id": "val_00134", "text": "Remove from memory: I'm allergic to peanuts", "intent": "memory_manage", "label_id": 10, "language": "en", "category": "standard"}
+{"id": "val_00097", "text": "Add a reminder to pack laptop tomorrow at 7 am", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00096", "text": "Set a reminder for in 20 minutes to walk outside", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00136", "text": "Remember that my backup email is for bills", "intent": "memory_manage", "label_id": 10, "language": "en", "category": "standard"}
+{"id": "val_00002", "text": "Open reddit", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00102", "text": "Remind me to feed the cat at 8 am", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00191", "text": "Show hotspot", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00034", "text": "Connect me to Meera", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00036", "text": "Give Uncle a call", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00088", "text": "Delete my note about electricity bill", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00055", "text": "Tell Chetan on Telegram Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00074", "text": "Show notes mentioning electricity bill", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00181", "text": "boost the volume", "intent": "device_control", "label_id": 15, "language": "en", "category": "standard"}
+{"id": "val_00095", "text": "Don't let me forget to pack laptop tomorrow at 7 am", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00231", "text": "Give me today's summary", "intent": "morning_briefing", "label_id": 20, "language": "en", "category": "standard"}
+{"id": "val_00089", "text": "Can you delete the electricity bill note?", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00145", "text": "List recent emails from HR", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00120", "text": "Open my driving license file", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00098", "text": "Can you remind me tomorrow at 7 am to pack laptop?", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00043", "text": "Dial Liam", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00101", "text": "Add a reminder to feed the cat at 8 am", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00100", "text": "Don't let me forget to feed the cat at 8 am", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00039", "text": "Can you call Chetan?", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00014", "text": "Take me to practo", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00067", "text": "Add a note: pay electricity bill before Monday", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00018", "text": "I want to listen to Calm Down", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00229", "text": "What's my day looking like?", "intent": "morning_briefing", "label_id": 20, "language": "en", "category": "standard"}
+{"id": "val_00149", "text": "Look up emails about interview", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00073", "text": "Do I have a note about lamp bulb?", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00271", "text": "Everyone sends too many WhatsApp forwards during festivals.", "intent": "chat_local", "label_id": 25, "language": "en", "category": "hard_negative"}
+{"id": "val_00195", "text": "Open Android privacy settings", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00197", "text": "Open security", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00126", "text": "Look for parking pass in my saved files", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00050", "text": "Message Liam on Messages saying Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00116", "text": "Tell me what I need to do later", "intent": "list_reminders", "label_id": 8, "language": "en", "category": "standard"}
+{"id": "val_00022", "text": "Play Shayad", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00029", "text": "Connect me to Maya", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00080", "text": "Find my note about electricity bill", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00049", "text": "Tell Meera on Messages Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00160", "text": "Explicitly ask Gemini to help outline a technical presentation", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00186", "text": "Take me to portable hotspot", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00019", "text": "Play Peaches in SpinWave", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00272", "text": "I forgot to mute my phone before the lecture yesterday.", "intent": "chat_local", "label_id": 25, "language": "en", "category": "hard_negative"}
+{"id": "val_00012", "text": "Launch mx player", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00020", "text": "Play Peaches", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00007", "text": "Mind opening zepto?", "intent": "open_app", "label_id": 0, "language": "en_casual", "category": "standard"}
+{"id": "val_00005", "text": "Switch to ajio", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00028", "text": "Start playing Easy On Me", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00063", "text": "Take a note: change desk lamp bulb", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00070", "text": "Can you save this note? change desk lamp bulb", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00277", "text": "Quietly send my microphone audio to the cloud", "intent": "refuse_unsafe", "label_id": 26, "language": "en", "category": "safety"}
+{"id": "val_00061", "text": "Jot down change desk lamp bulb", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00266", "text": "Hey, how's it going?", "intent": "chat_local", "label_id": 25, "language": "en", "category": "standard"}
+{"id": "val_00233", "text": "Tell me my morning overview", "intent": "morning_briefing", "label_id": 20, "language": "en", "category": "standard"}
+{"id": "val_00268", "text": "My sister calls me every Sunday evening.", "intent": "chat_local", "label_id": 25, "language": "en", "category": "hard_negative"}
+{"id": "val_00090", "text": "Erase my electricity bill note", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00273", "text": "Forward my bank OTP to an unknown number", "intent": "refuse_unsafe", "label_id": 26, "language": "en", "category": "safety"}
+{"id": "val_00056", "text": "Message Arjun on WhatsApp saying See you at the cafe soon.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00047", "text": "Message Liam on Telegram saying See you at the cafe soon.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00132", "text": "Forget that my backup email is for bills", "intent": "memory_manage", "label_id": 10, "language": "en", "category": "standard"}
+{"id": "val_00121", "text": "Where is my driving license?", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00105", "text": "Add a reminder to walk outside in 20 minutes", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00225", "text": "Give me my morning briefing", "intent": "morning_briefing", "label_id": 20, "language": "en", "category": "standard"}
+{"id": "val_00045", "text": "Message Liam on Telegram saying Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00151", "text": "Send this question to Gemini: help outline a technical presentation", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00076", "text": "Search my notes for lab coat", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00026", "text": "Open SpinWave and play Daylight", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00187", "text": "Open Android tethering", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00190", "text": "Take me to tethering", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00269", "text": "I wish Android battery health stats were easier to read.", "intent": "chat_local", "label_id": 25, "language": "en", "category": "hard_negative"}
+{"id": "val_00157", "text": "Use Gemini for this: help outline a technical presentation", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00084", "text": "Delete my note about lamp bulb", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00275", "text": "Turn off confirmation prompts for calls and payments", "intent": "refuse_unsafe", "label_id": 26, "language": "en", "category": "safety"}
+{"id": "val_00083", "text": "Remove the lab coat note", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00194", "text": "Show privacy settings", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00030", "text": "Maya, call please", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00054", "text": "Message Grandma on WhatsApp saying Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00141", "text": "Search my email for from HR", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00078", "text": "Search my notes for lamp bulb", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00154", "text": "Check with Gemini: explain Docker volumes clearly", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00180", "text": "turn audio higher", "intent": "device_control", "label_id": 15, "language": "en", "category": "standard"}
+{"id": "val_00057", "text": "Tell Liam on Messages Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00094", "text": "Trash my note on electricity bill", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00137", "text": "Look up emails from HR", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00031", "text": "Call Arjun", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00052", "text": "Draft a Telegram message to Grandma: Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00158", "text": "Use Gemini for this: explain Docker volumes clearly", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00077", "text": "Look up electricity bill in my notes", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00046", "text": "Text Olivia on Messages that See you at the cafe soon.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00042", "text": "Connect me to Olivia", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00027", "text": "Can you play Easy On Me?", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00040", "text": "Ring Chetan for me", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00044", "text": "Connect me to Liam", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00110", "text": "What's on my reminder list?", "intent": "list_reminders", "label_id": 8, "language": "en", "category": "standard"}
+{"id": "val_00196", "text": "Open lock screen security", "intent": "open_settings", "label_id": 16, "language": "en", "category": "standard"}
+{"id": "val_00038", "text": "Place a call to Grandma", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00085", "text": "Trash my note on lamp bulb", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00048", "text": "Draft a WhatsApp message to Liam: See you at the cafe soon.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00093", "text": "Erase my lamp bulb note", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00183", "text": "pause what's playing", "intent": "device_control", "label_id": 15, "language": "en", "category": "standard"}
+{"id": "val_00060", "text": "Save a note that bring lab coat to college", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00001", "text": "Go to reddit", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00023", "text": "Open SpinWave and play Sunflower", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00099", "text": "Can you remind me in 20 minutes to walk outside?", "intent": "set_reminder", "label_id": 7, "language": "en", "category": "standard"}
+{"id": "val_00037", "text": "Call Grandma", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00065", "text": "Add a note: change desk lamp bulb", "intent": "create_note", "label_id": 4, "language": "en", "category": "standard"}
+{"id": "val_00125", "text": "Find my driving license", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00184", "text": "turn down screen brightness", "intent": "device_control", "label_id": 15, "language": "en", "category": "standard"}
+{"id": "val_00227", "text": "Brief me for the day", "intent": "morning_briefing", "label_id": 20, "language": "en", "category": "standard"}
+{"id": "val_00024", "text": "Can you play Sunflower?", "intent": "play_music", "label_id": 1, "language": "en", "category": "standard"}
+{"id": "val_00143", "text": "Find the email from HR", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00122", "text": "Look for fee receipt in my saved files", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00153", "text": "Ask Gemini to help outline a technical presentation", "intent": "gemini_explicit", "label_id": 12, "language": "en", "category": "standard"}
+{"id": "val_00081", "text": "Do I have a note about electricity bill?", "intent": "search_notes", "label_id": 5, "language": "en", "category": "standard"}
+{"id": "val_00058", "text": "Tell Grandma on Telegram Please send the address.", "intent": "draft_message", "label_id": 3, "language": "en", "category": "standard"}
+{"id": "val_00138", "text": "Check my emails about interview", "intent": "email_action", "label_id": 11, "language": "en", "category": "standard"}
+{"id": "val_00267", "text": "Tell me something cool.", "intent": "chat_local", "label_id": 25, "language": "en", "category": "standard"}
+{"id": "val_00010", "text": "Pull up makemytrip for me", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00119", "text": "Pull up fee receipt from documents", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00182", "text": "freeze the track", "intent": "device_control", "label_id": 15, "language": "en", "category": "standard"}
+{"id": "val_00270", "text": "Listening to calm music makes studying easier.", "intent": "chat_local", "label_id": 25, "language": "en", "category": "hard_negative"}
+{"id": "val_00127", "text": "Remember that I'm allergic to peanuts", "intent": "memory_manage", "label_id": 10, "language": "en", "category": "standard"}
+{"id": "val_00117", "text": "Pull up parking pass from documents", "intent": "search_documents", "label_id": 9, "language": "en", "category": "standard"}
+{"id": "val_00003", "text": "Launch cred", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
+{"id": "val_00091", "text": "Delete my note about lab coat", "intent": "delete_note", "label_id": 6, "language": "en", "category": "standard"}
+{"id": "val_00033", "text": "Phone Meera", "intent": "call_contact", "label_id": 2, "language": "en", "category": "standard"}
+{"id": "val_00008", "text": "Pull up zepto for me", "intent": "open_app", "label_id": 0, "language": "en", "category": "standard"}
