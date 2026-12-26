@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import '../../core/services/gguf_inspector.dart';
 import '../../core/services/local_llm_service.dart';
 import '../../core/services/local_runtime_preferences.dart';
 import '../../core/services/model_store.dart';
+import '../../core/services/noryx_tts_service.dart';
 import '../../core/theme/noryx_theme.dart';
 
 class ModelsScreen extends StatefulWidget {
@@ -25,7 +27,6 @@ class _ModelsScreenState extends State<ModelsScreen> {
   final _store = ModelStore();
   final _llm = LocalLlmService.instance;
   final _prefs = LocalRuntimePreferences.instance;
-  final _customUrlController = TextEditingController();
 
   Map<ModelRole, List<FileSystemEntity>> _files = const {};
   Set<String> _installedIds = const {};
@@ -39,26 +40,39 @@ class _ModelsScreenState extends State<ModelsScreen> {
   bool _loadingInventory = true;
   bool _loadingDevice = true;
   bool _savingConfig = false;
+  bool _importingLocal = false;
   String? _workingPath;
   String? _selectedModelPath;
   String? _status;
   bool _statusIsError = false;
-
-  String? _downloadingModelId;
-  String _downloadPhase = '';
-  bool _cancelDownload = false;
-  int _downloadReceivedBytes = 0;
-  int _downloadTotalBytes = -1;
+  VoidCallback? _setupListener;
+  bool _lastSetupInstalled = false;
 
   @override
   void initState() {
     super.initState();
+    _lastSetupInstalled = BundledModelBootstrapper.state.value.installed;
+    _setupListener = () {
+      final nowInstalled = BundledModelBootstrapper.state.value.installed;
+      if (nowInstalled && !_lastSetupInstalled) {
+        _lastSetupInstalled = true;
+        unawaited(_loadAll());
+      } else {
+        _lastSetupInstalled = nowInstalled;
+      }
+    };
+    BundledModelBootstrapper.state.addListener(_setupListener!);
     _loadAll();
+    unawaited(NoryxTtsService.instance.loadVoicePreferences());
+    unawaited(BundledModelBootstrapper.ensureInstalledInBackground());
   }
 
   @override
   void dispose() {
-    _customUrlController.dispose();
+    final listener = _setupListener;
+    if (listener != null) {
+      BundledModelBootstrapper.state.removeListener(listener);
+    }
     super.dispose();
   }
 
@@ -80,15 +94,31 @@ class _ModelsScreenState extends State<ModelsScreen> {
     await _autoReconnectInstalledRolesIfUnset();
   }
 
-  /// If a role model is already on disk and nothing is selected yet,
-  /// automatically reconnect it so Model Manager reflects reality. For LLM
-  /// files, only auto-reconnect if secure storage recovered a corrupt key so an
-  /// explicit user "Disconnect" is always respected.
+  /// Automatically connects installed bundled/local roles when nothing is
+  /// selected yet. Only auto-reconnects LLM when secure storage recovered a
+  /// corrupt key so an explicit user "Disconnect" is always respected.
   Future<void> _autoReconnectInstalledRolesIfUnset() async {
     var changed = false;
     for (final role in ModelRole.values) {
       if (role == ModelRole.llm) continue;
-      if (_selectedRoleIds[role] != null) continue;
+      final existingId = _selectedRoleIds[role];
+      if (existingId != null && !kRetiredBundledModelIds.contains(existingId)) continue;
+      final preferred = _bundledDefaultForRole(role);
+      if (preferred != null && _installedIds.contains(preferred)) {
+        _selectedRoleIds[role] = preferred;
+        await _prefs.selectRoleModel(role, preferred);
+        changed = true;
+        continue;
+      }
+      final localMatch = localBundledVoiceEntriesForRole(role)
+          .where((e) => _installedIds.contains(e.id))
+          .firstOrNull;
+      if (localMatch != null) {
+        _selectedRoleIds[role] = localMatch.id;
+        await _prefs.selectRoleModel(role, localMatch.id);
+        changed = true;
+        continue;
+      }
       final match = catalogEntriesForRole(role)
           .where((e) => _installedIds.contains(e.id))
           .firstOrNull;
@@ -99,18 +129,24 @@ class _ModelsScreenState extends State<ModelsScreen> {
       }
     }
     if (_selectedModelPath == null && _prefs.lastStorageWarning != null) {
-      for (final llm in kRecommendedGgufModels) {
-        final file = _findLlmFileByName(llm.fileName);
-        if (file != null) {
-          _selectedModelPath = file.path;
-          await _prefs.selectModelPath(file.path);
-          changed = true;
-          break;
-        }
+      final finetuned = _findLlmFileByName(kFinetunedLocalModelFileName);
+      if (finetuned != null) {
+        _selectedModelPath = finetuned.path;
+        await _prefs.selectModelPath(finetuned.path);
+        changed = true;
       }
     }
     if (changed && mounted) setState(() {});
   }
+
+  static String? _bundledDefaultForRole(ModelRole role) => switch (role) {
+        ModelRole.kws => 'kws-gigaspeech-3.3m',
+        ModelRole.vad => 'vad-silero-fp32',
+        ModelRole.asr => kBundledMoonshineBaseEnId,
+        ModelRole.tts => kBundledKokoroV1EnId,
+        ModelRole.speaker => 'speaker-wespeaker-campplus-en',
+        ModelRole.llm => null,
+      };
 
   Future<void> _refreshInventory() async {
     try {
@@ -207,13 +243,138 @@ class _ModelsScreenState extends State<ModelsScreen> {
     }
   }
 
+  Future<void> _verifyOrRestoreBundled() async {
+    _setStatus('Checking & restoring bundled offline models from APK…');
+    await BundledModelBootstrapper.ensureInstalledInBackground();
+    await _loadAll(forcePrefsRefresh: true);
+    final setup = BundledModelBootstrapper.state.value;
+    if (setup.error != null) {
+      _setStatus(setup.error!, isError: true);
+    } else if (setup.installed) {
+      _setStatus('All bundled offline models are verified and ready.');
+    }
+  }
+
+  Future<void> _importLocalModelSheet() async {
+    if (_importingLocal || _workingPath != null) return;
+    final role = await showModalBottomSheet<ModelRole>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Import local model file',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Pick a local file from device storage. NORYX copies it privately and verifies SHA-256.',
+                style: TextStyle(fontSize: 12, color: NoryxTheme.muted),
+              ),
+              const SizedBox(height: 12),
+              ListTile(
+                leading: const Icon(Icons.memory_outlined, color: NoryxTheme.cyan),
+                title: const Text('Local Language Model (.gguf)'),
+                subtitle: const Text('Qwen, Llama, or custom NORYX finetuned GGUF'),
+                onTap: () => Navigator.pop(sheetContext, ModelRole.llm),
+              ),
+              ListTile(
+                leading: const Icon(Icons.record_voice_over_outlined, color: NoryxTheme.goldInk),
+                title: const Text('Owner Voice Model (.onnx)'),
+                subtitle: const Text('Single speaker-embedding ONNX file'),
+                onTap: () => Navigator.pop(sheetContext, ModelRole.speaker),
+              ),
+              ListTile(
+                leading: const Icon(Icons.graphic_eq_outlined, color: NoryxTheme.success),
+                title: const Text('Voice Activity Detection (.onnx)'),
+                subtitle: const Text('Silero VAD ONNX file'),
+                onTap: () => Navigator.pop(sheetContext, ModelRole.vad),
+              ),
+              ListTile(
+                leading: const Icon(Icons.hearing_outlined, color: NoryxTheme.ink),
+                title: const Text('Wake-word Pack (5 files)'),
+                subtitle: const Text('encoder, decoder, joiner, tokens.txt, keywords.txt'),
+                onTap: () => Navigator.pop(sheetContext, ModelRole.kws),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (role == null || !mounted) return;
+    await _importForRole(role);
+  }
+
+  Future<void> _importForRole(ModelRole role) async {
+    setState(() => _importingLocal = true);
+    try {
+      final records = await _store.importFiles(role);
+      if (records.isEmpty) {
+        _setStatus('Import cancelled.');
+        return;
+      }
+      await _refreshInventory();
+      if (role == ModelRole.llm) {
+        final gguf = records
+            .where((r) => r.name.toLowerCase().endsWith('.gguf'))
+            .firstOrNull;
+        if (gguf != null) {
+          final file = File(gguf.path);
+          await _connectExistingGguf(file, displayName: gguf.name);
+          return;
+        }
+      }
+      _setStatus('Imported ${records.length} file(s) for ${role.label} offline.');
+    } catch (error) {
+      _setStatus('Local import failed: $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _importingLocal = false);
+    }
+  }
+
+  Future<void> _loadIntoRam(File file, {String? displayName}) async {
+    final label = displayName ?? p.basename(file.path);
+    setState(() => _workingPath = file.path);
+    _setStatus('Loading "$label" into RAM…');
+    try {
+      if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
+        await _store.registerBundledModels(prefs: _prefs);
+        if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
+          throw StateError(
+            'SHA-256 integrity check failed. Restore bundled models or re-import this file.',
+          );
+        }
+      }
+      final report = await _llm.load(file.path, config: _config);
+      await _prefs.selectModelPath(file.path);
+      if (!mounted) return;
+      setState(() {
+        _selectedModelPath = file.path;
+        _metadata[file.path] = report.metadata;
+        _assessments[file.path] = report.assessment;
+      });
+      _setStatus(
+        'Loaded "$label" into RAM (${report.loadDurationMs} ms · ${report.cpuThreads} CPU threads). Ready for offline Assistant.',
+      );
+    } catch (error) {
+      _setStatus('Could not load "$label": $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _workingPath = null);
+    }
+  }
+
   Future<void> _clearSelectedLlm() async {
     setState(() => _workingPath = _selectedModelPath ?? _llm.activePath ?? 'selection');
     try {
       await _llm.unload();
       await _prefs.clearSelectedModelPath();
       if (mounted) setState(() => _selectedModelPath = null);
-      _setStatus('Disconnected local LLM. File remains on disk; tap Connect to reuse it without re-downloading.');
+      _setStatus('Disconnected local LLM. File remains on disk; tap Connect or Load anytime.');
     } catch (error) {
       _setStatus('Could not disconnect local LLM: $error', isError: true);
     } finally {
@@ -227,7 +388,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
     _setStatus('Reading GGUF metadata without loading tensor weights…');
     try {
       if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
-        throw StateError('SHA-256 manifest check failed. Delete and re-download this model.');
+        await _store.registerBundledModels(prefs: _prefs);
+        if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
+          throw StateError('SHA-256 manifest check failed. Restore or re-import this model.');
+        }
       }
       final metadata = await GgufInspector.inspect(file);
       DeviceSnapshot? device;
@@ -235,14 +399,13 @@ class _ModelsScreenState extends State<ModelsScreen> {
       var msg = 'GGUF header verified offline.';
       try {
         device = await AndroidBridge().getDeviceInfo();
-        final config = _config;
         assessment = LocalRuntimePolicy.assess(
           device: device,
           metadata: metadata,
-          contextSize: config.contextSize,
+          contextSize: _config.contextSize,
         );
         msg = assessment.accepted
-            ? 'GGUF verified & RAM admission PASSED. Ready for on-demand local reasoning.'
+            ? 'GGUF verified & RAM admission PASSED. Ready to load offline.'
             : 'GGUF verified, but RAM admission is blocked right now: ${assessment.reason}';
       } catch (e) {
         msg = 'GGUF verified offline; live Android telemetry unavailable (${e.runtimeType}).';
@@ -270,7 +433,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
     _setStatus('Verifying ${displayName ?? p.basename(file.path)} and connecting…');
     try {
       if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
-        throw StateError('SHA-256 integrity check failed. Delete and re-download this model.');
+        await _store.registerBundledModels(prefs: _prefs);
+        if (!await _store.verifyImportedFile(ModelRole.llm, file)) {
+          throw StateError('SHA-256 integrity check failed. Restore or re-import this model.');
+        }
       }
       final metadata = await GgufInspector.inspect(file);
       final config = _config;
@@ -279,7 +445,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
       }
       if (metadata.contextLength == null || metadata.contextLength! < config.contextSize) {
         throw StateError(
-          'Model context (${metadata.contextLength ?? 'unknown'}) is below your configured ${config.contextSize}-token window. Lower context size above.',
+          'Model context (${metadata.contextLength ?? 'unknown'}) is below your configured ${config.contextSize}-token window. Lower context size below.',
         );
       }
       if (metadata.estimateKvCacheBytes(config.contextSize) == null) {
@@ -293,7 +459,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         _metadata[file.path] = metadata;
       });
       _setStatus(
-        'Connected "${displayName ?? p.basename(file.path)}" for on-demand local reasoning (no re-download needed). Open Assistant to chat.',
+        'Connected "${displayName ?? p.basename(file.path)}" for offline reasoning. Tap Load to warm it in RAM or open Assistant.',
       );
     } catch (error) {
       _setStatus('Could not connect local model: $error', isError: true);
@@ -302,130 +468,58 @@ class _ModelsScreenState extends State<ModelsScreen> {
     }
   }
 
-  Future<void> _downloadGguf({
-    required String id,
-    required String label,
-    required String url,
-    List<String> fallbackUrls = const [],
-    required String fileName,
-  }) async {
-    if (_downloadingModelId != null || _workingPath != null) return;
-    setState(() {
-      _downloadingModelId = id;
-      _downloadPhase = 'Downloading $label over HTTPS…';
-      _cancelDownload = false;
-      _downloadReceivedBytes = 0;
-      _downloadTotalBytes = -1;
-    });
-    _setStatus('Downloading $label over HTTPS… Keep NORYX open until complete.');
-    try {
-      final record = await _store.downloadGgufFromUrl(
-        url: url,
-        fallbackUrls: fallbackUrls,
-        fileName: fileName,
-        isCancelled: () => _cancelDownload,
-        onProgress: (received, total) {
-          if (!mounted) return;
-          setState(() {
-            _downloadReceivedBytes = received;
-            _downloadTotalBytes = total;
-          });
-        },
-      );
-      final file = File(record.path);
-      final metadata = await GgufInspector.inspect(file);
-      final config = _config;
-      var autoConnected = false;
-      if (metadata.tensorCount > 0 &&
-          metadata.contextLength != null &&
-          metadata.contextLength! >= config.contextSize &&
-          metadata.estimateKvCacheBytes(config.contextSize) != null) {
-        if (_llm.isLoaded && _llm.activePath != file.path) await _llm.unload();
-        await _prefs.selectModelPath(file.path);
-        autoConnected = true;
-      }
-      if (!mounted) return;
-      setState(() {
-        _metadata[file.path] = metadata;
-        if (autoConnected) _selectedModelPath = file.path;
-      });
-      await _refreshInventory();
-      _setStatus(
-        autoConnected
-            ? 'Downloaded, SHA-256 verified, and connected "$label". Open Assistant to use it.'
-            : 'Downloaded "$label", but context (${metadata.contextLength}) did not match configured ${config.contextSize}. Lower context size and tap Connect.',
-        isError: !autoConnected,
-      );
-    } catch (error) {
-      _setStatus('Download failed for "$label": $error', isError: true);
-    } finally {
-      if (mounted) {
-        setState(() {
-          _downloadingModelId = null;
-          _downloadPhase = '';
-          _cancelDownload = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _downloadRoleModel(ModelCatalogEntry entry) async {
-    if (_downloadingModelId != null || _workingPath != null) return;
-    setState(() {
-      _downloadingModelId = entry.id;
-      _downloadPhase = 'Connecting over HTTPS…';
-      _cancelDownload = false;
-      _downloadReceivedBytes = 0;
-      _downloadTotalBytes = entry.approxSizeBytes;
-    });
-    _setStatus('Downloading ${entry.name} (${entry.role.label}) over HTTPS…');
-    try {
-      await _store.downloadRolePack(
-        entry,
-        isCancelled: () => _cancelDownload,
-        onPhase: (phase) {
-          if (mounted) setState(() => _downloadPhase = phase);
-        },
-        onProgress: (received, total) {
-          if (!mounted) return;
-          setState(() {
-            _downloadReceivedBytes = received;
-            _downloadTotalBytes = total > 0 ? total : entry.approxSizeBytes;
-          });
-        },
-      );
-      await _prefs.selectRoleModel(entry.role, entry.id);
-      if (mounted) setState(() => _selectedRoleIds[entry.role] = entry.id);
-      await _refreshInventory();
-      final runtimeNote = switch (entry.role) {
-        ModelRole.kws => 'Auto-connected to Home → Arm Hey NORYX & Security Centre.',
-        ModelRole.asr => 'Auto-connected (Moonshine / SenseVoice / Whisper offline).',
-        ModelRole.speaker => 'Auto-connected for 5-sample owner voice enrollment in Security Centre.',
-        ModelRole.tts => 'Auto-connected for neural voice replies with bundled lexicon.',
-        ModelRole.vad => 'Auto-connected for Silero speech denoising before transcription.',
-        ModelRole.llm => 'Auto-connected for on-demand local reasoning.',
-      };
-      _setStatus('Downloaded and connected "${entry.name}". $runtimeNote');
-    } catch (error) {
-      _setStatus('Download failed for "${entry.name}": $error', isError: true);
-    } finally {
-      if (mounted) {
-        setState(() {
-          _downloadingModelId = null;
-          _downloadPhase = '';
-          _cancelDownload = false;
-        });
-      }
-    }
-  }
-
   Future<void> _connectExistingRoleModel(ModelCatalogEntry entry) async {
     await _prefs.selectRoleModel(entry.role, entry.id);
     if (mounted) setState(() => _selectedRoleIds[entry.role] = entry.id);
-    _setStatus('Connected "${entry.name}" (${entry.role.label}) locally — no re-download needed.');
+    _setStatus('Selected "${entry.name}" (${entry.role.label}) offline.');
   }
 
-  Future<void> _deleteGguf(File file, String label) async {
+  Future<void> _connectLocalVoiceModel(LocalBundledVoiceMetadata entry) async {
+    await _prefs.selectRoleModel(entry.role, entry.id);
+    if (mounted) setState(() => _selectedRoleIds[entry.role] = entry.id);
+    _setStatus('Selected "${entry.name}" (${entry.role.label}) offline.');
+  }
+
+  Future<void> _deleteLocalVoiceModel(LocalBundledVoiceMetadata entry) async {
+    setState(() => _workingPath = entry.id);
+    try {
+      await _store.deleteRolePackById(entry.role, entry.id);
+      if (_selectedRoleIds[entry.role] == entry.id) {
+        await _prefs.clearSelectedRoleModel(entry.role);
+        _selectedRoleIds[entry.role] = null;
+      }
+      await _refreshInventory();
+      _setStatus('Removed "${entry.name}" (${entry.role.label}).');
+    } catch (error) {
+      _setStatus('Could not remove "${entry.name}": $error', isError: true);
+    } finally {
+      if (mounted) setState(() => _workingPath = null);
+    }
+  }
+
+  Future<void> _deleteGguf(File file, String label, {bool isBundled = false}) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(isBundled ? 'Remove bundled model?' : 'Delete local model?'),
+        content: Text(
+          isBundled
+              ? 'Remove "$label" from private storage to save space? You can restore it anytime from this APK via Verify / Restore.'
+              : 'Delete "$label" from private storage? This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
     setState(() => _workingPath = file.path);
     try {
       if (_llm.activePath == file.path) await _llm.unload();
@@ -454,9 +548,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
         _selectedRoleIds[entry.role] = null;
       }
       await _refreshInventory();
-      _setStatus('Deleted "${entry.name}" (${entry.role.label}).');
+      _setStatus('Removed "${entry.name}" (${entry.role.label}).');
     } catch (error) {
-      _setStatus('Could not delete "${entry.name}": $error', isError: true);
+      _setStatus('Could not remove "${entry.name}": $error', isError: true);
     } finally {
       if (mounted) setState(() => _workingPath = null);
     }
@@ -517,64 +611,166 @@ class _ModelsScreenState extends State<ModelsScreen> {
               const LinearProgressIndicator(minHeight: 2),
               const SizedBox(height: 10),
             ],
+            _bundledStatusCard(),
+            const SizedBox(height: 12),
             if (_status != null) ...[
               _statusBanner(_status!, isError: _statusIsError),
               const SizedBox(height: 12),
             ],
-                  _connectedSummaryCard(activePath),
-                  const SizedBox(height: 12),
-                  _resourceCard(),
-                  const SizedBox(height: 12),
-                  _runtimeCard(config),
-                  const SizedBox(height: 12),
-                  _llmCatalogCard(),
-                  const SizedBox(height: 12),
-                  _roleCatalogCard(
-                    role: ModelRole.kws,
-                    badge: 'HEY NORYX LIVE',
-                    badgeColor: NoryxTheme.success,
-                    subtitle:
-                        'Installs Zipformer2 + all 12 verified "HEY NORYX" phonetic variants from desktop j2.0. Auto-connects to Home → Arm Hey NORYX & Security Centre.',
-                  ),
-                  const SizedBox(height: 12),
-                  _roleCatalogCard(
-                    role: ModelRole.speaker,
-                    badge: 'ENROLLMENT LIVE',
-                    badgeColor: NoryxTheme.goldInk,
-                    subtitle:
-                        'Powers real 5-sample owner voice enrollment & cosine matching inside Security Centre (encrypted via Android Keystore). Personalization only — NEVER authorizes calls.',
-                  ),
-                  const SizedBox(height: 12),
-                  _roleCatalogCard(
-                    role: ModelRole.asr,
-                    badge: 'MOONSHINE / WHISPER LIVE',
-                    badgeColor: NoryxTheme.success,
-                    subtitle:
-                        'Moonshine Tiny EN (~28 MB) & SenseVoice INT8 give ultra-fast English commands. Whisper Tiny/Base handle Hindi, Marathi & Hinglish.',
-                  ),
-                  const SizedBox(height: 12),
-                  _roleCatalogCard(
-                    role: ModelRole.vad,
-                    badge: 'SILERO VAD LIVE',
-                    badgeColor: NoryxTheme.success,
-                    subtitle:
-                        'Strips background noise & silence locally inside the ASR worker before decoding so commands finish faster and cleaner.',
-                  ),
-                  const SizedBox(height: 12),
-                  _roleCatalogCard(
-                    role: ModelRole.tts,
-                    badge: 'KOKORO + PIPER LIVE',
-                    badgeColor: NoryxTheme.success,
-                    subtitle:
-                        'Offline neural voice playback with bundled verified lexicon-en-us.txt (Kokoro v0.19 & Piper). Includes strictly-offline Android voice fallback for immediate replies & Hindi text.',
-                  ),
-                  const SizedBox(height: 12),
-                  _safetyBoundariesCard(),
-                ],
-              ),
+            _connectedSummaryCard(activePath),
+            const SizedBox(height: 12),
+            _llmLocalCard(activePath),
+            const SizedBox(height: 12),
+            _roleSectionCard(
+              role: ModelRole.kws,
+              badge: 'COLD-ROBUST KWS',
+              badgeColor: NoryxTheme.success,
+              subtitle:
+                  'Zipformer2 GigaSpeech 3.3M with 23 verified "HEY NORYX" variants including cold/blocked-nose shifts. Runs locally in Security Centre & Home.',
+            ),
+            const SizedBox(height: 12),
+            _roleSectionCard(
+              role: ModelRole.speaker,
+              badge: 'PERSONALIZATION ONLY',
+              badgeColor: NoryxTheme.goldInk,
+              subtitle:
+                  'WeSpeaker CAM++ for 5-sample owner voice matching (Android Keystore encrypted). Personalization only — NEVER authorizes actions.',
+            ),
+            const SizedBox(height: 12),
+            _roleSectionCard(
+              role: ModelRole.asr,
+              badge: 'MOONSHINE + COLD WHISPER',
+              badgeColor: NoryxTheme.success,
+              subtitle:
+                  'Moonshine Base EN is default (0.45% WER, fast). Switch to Whisper Base EN Cold/Noisy when congested or in a noisy room.',
+            ),
+            const SizedBox(height: 12),
+            _roleSectionCard(
+              role: ModelRole.vad,
+              badge: 'SILERO VAD',
+              badgeColor: NoryxTheme.success,
+              subtitle:
+                  'Strips silence & background noise locally inside the ASR worker before decoding.',
+            ),
+            const SizedBox(height: 12),
+            _roleSectionCard(
+              role: ModelRole.tts,
+              badge: 'KOKORO V1.0 EN',
+              badgeColor: NoryxTheme.success,
+              subtitle:
+                  'English-only Kokoro v1.0 INT8 (af_heart default, 1.08×) with espeak-ng-data, custom NORYX lexicon, and sentence-chunked playback.',
+            ),
+            const SizedBox(height: 12),
+            _resourceCard(),
+            const SizedBox(height: 12),
+            _runtimeCard(config),
+            const SizedBox(height: 12),
+            _safetyBoundariesCard(),
+          ],
+        ),
       ),
     );
   }
+
+  Widget _bundledStatusCard() => ValueListenableBuilder<BundledModelSetupState>(
+        valueListenable: BundledModelBootstrapper.state,
+        builder: (_, setup, _) {
+          final isError = setup.error != null && setup.error!.isNotEmpty;
+          final pct = setup.progressFraction;
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        setup.installed
+                            ? Icons.offline_pin_outlined
+                            : isError
+                                ? Icons.error_outline
+                                : Icons.inventory_2_outlined,
+                        size: 18,
+                        color: setup.installed
+                            ? NoryxTheme.success
+                            : isError
+                                ? NoryxTheme.danger
+                                : NoryxTheme.cyan,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          setup.installing
+                              ? 'INSTALLING BUNDLED OFFLINE MODELS'
+                              : setup.installed
+                                  ? 'BUNDLED OFFLINE MODELS READY'
+                                  : isError
+                                      ? 'BUNDLED MODEL SETUP ISSUE'
+                                      : 'BUNDLED OFFLINE MODELS',
+                          style: TextStyle(
+                            fontSize: 10,
+                            letterSpacing: 1.1,
+                            fontWeight: FontWeight.w800,
+                            color: setup.installed
+                                ? NoryxTheme.success
+                                : isError
+                                    ? NoryxTheme.danger
+                                    : NoryxTheme.cyan,
+                          ),
+                        ),
+                      ),
+                      if (setup.installed && !setup.installing)
+                        _miniChip('100% OFFLINE', NoryxTheme.success),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  if (setup.installing) ...[
+                    LinearProgressIndicator(value: pct, minHeight: 3),
+                    const SizedBox(height: 6),
+                    Text(
+                      setup.totalBytes > 0
+                          ? '${_size(setup.progressBytes)} / ${_size(setup.totalBytes)} (${((pct ?? 0) * 100).toStringAsFixed(0)}%)${setup.currentModel.isNotEmpty ? " · ${setup.currentModel}" : ""}'
+                          : 'Copying verified models from APK…',
+                      style: const TextStyle(color: NoryxTheme.muted, fontSize: 11),
+                    ),
+                  ] else if (isError) ...[
+                    Text(
+                      setup.error!,
+                      style: const TextStyle(color: NoryxTheme.danger, fontSize: 11),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _verifyOrRestoreBundled,
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('Retry setup'),
+                    ),
+                  ] else ...[
+                    Text(
+                      setup.installed
+                          ? 'All ${setup.modelCount > 0 ? setup.modelCount : 7} verified offline models are installed from this APK. Zero remote downloads needed.'
+                          : 'Core offline speech, wake-word, voice, and 27-intent LLM weights are bundled inside this APK and install automatically on first launch.',
+                      style: const TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.35),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _verifyOrRestoreBundled,
+                          icon: const Icon(Icons.verified_outlined, size: 16),
+                          label: const Text('Verify / Restore Bundled'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      );
 
   Widget _statusBanner(String text, {required bool isError}) => Container(
         padding: const EdgeInsets.all(12),
@@ -602,6 +798,8 @@ class _ModelsScreenState extends State<ModelsScreen> {
   Widget _connectedSummaryCard(String? activePath) {
     final connectedLlmName = _selectedModelPath == null ? null : p.basename(_selectedModelPath!);
     final inMemory = activePath != null;
+    final hasKws = _installedIds.any((id) => id.startsWith('kws-')) ||
+        _installedIds.contains('__kws_active_custom__');
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(14),
@@ -631,9 +829,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
                       ),
                       Text(
                         connectedLlmName == null
-                            ? 'Tap Download & Connect on Qwen2.5 0.5B below.'
+                            ? 'Tap Load on the bundled NORYX Qwen2.5 0.5B model or import a local GGUF below.'
                             : inMemory
-                                ? 'Loaded in RAM right now for inference.'
+                                ? 'Loaded · Ready in RAM for offline inference.'
                                 : 'Connected on demand (0 MB RAM while idle; auto-loads in Assistant).',
                         style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
                       ),
@@ -649,11 +847,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Wake word: ${_installedIds.any((id) => id.startsWith("kws-")) || _installedIds.contains("__kws_active_custom__") ? "Connected" : "Not downloaded"}  ·  '
-              'Speaker: ${_selectedRoleIds[ModelRole.speaker] ?? "Not downloaded"}  ·  '
-              'ASR: ${_selectedRoleIds[ModelRole.asr] ?? "Not downloaded"}  ·  '
-              'VAD: ${_selectedRoleIds[ModelRole.vad] ?? "Not downloaded"}  ·  '
-              'TTS: ${_selectedRoleIds[ModelRole.tts] ?? "Not downloaded"}',
+              'Wake word: ${hasKws ? "Ready" : "Pending"}  ·  '
+              'Speaker: ${_selectedRoleIds[ModelRole.speaker] ?? "Pending"}  ·  '
+              'ASR: ${_selectedRoleIds[ModelRole.asr] ?? "Pending"}  ·  '
+              'VAD: ${_selectedRoleIds[ModelRole.vad] ?? "Pending"}  ·  '
+              'TTS: ${_selectedRoleIds[ModelRole.tts] ?? "Pending"}',
               style: const TextStyle(color: NoryxTheme.muted, fontSize: 10, height: 1.35),
             ),
           ],
@@ -662,20 +860,13 @@ class _ModelsScreenState extends State<ModelsScreen> {
     );
   }
 
-  Widget _llmCatalogCard() {
-    final device = _device;
-    final busy = _downloadingModelId != null;
-    final progress = _downloadTotalBytes > 0
-        ? (_downloadReceivedBytes / _downloadTotalBytes).clamp(0.0, 1.0)
-        : null;
-
-    // Also show any custom downloaded GGUF files not in the built-in catalog.
-    final catalogNames = kRecommendedGgufModels.map((m) => m.fileName.toLowerCase()).toSet();
+  Widget _llmLocalCard(String? activePath) {
+    final bundledFile = _findLlmFileByName(kFinetunedLocalModelFileName);
     final extraGgufs = (_files[ModelRole.llm] ?? const [])
         .whereType<File>()
         .where((f) =>
             f.path.toLowerCase().endsWith('.gguf') &&
-            !catalogNames.contains(p.basename(f.path).toLowerCase()))
+            p.basename(f.path).toLowerCase() != kFinetunedLocalModelFileName.toLowerCase())
         .toList();
 
     return Card(
@@ -686,77 +877,49 @@ class _ModelsScreenState extends State<ModelsScreen> {
           children: [
             _sectionHeader(
               'LOCAL LANGUAGE MODEL (LLM)',
-              badge: 'CPU RUNTIME LIVE',
+              badge: 'OFFLINE GGUF',
               badgeColor: NoryxTheme.success,
             ),
             const SizedBox(height: 6),
             const Text(
-              'Explicit tap-to-download over HTTPS (Hugging Face + verified ModelScope fallback). Once downloaded, NORYX shows Connected and never asks you to re-download.',
+              'Load the bundled 27-intent NORYX model straight into RAM, or import any local .gguf / .onnx file from your phone.',
               style: TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35),
             ),
             const SizedBox(height: 10),
-            for (final item in kRecommendedGgufModels)
-              _llmItemCard(item, device: device, busy: busy, progress: progress),
-            for (final file in extraGgufs) _customGgufCard(file),
-            const Divider(height: 16),
-            const Text('Custom HTTPS GGUF link', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
-            const SizedBox(height: 6),
-            TextField(
-              controller: _customUrlController,
-              enabled: !busy,
-              decoration: const InputDecoration(
-                hintText: 'https://.../model.gguf',
-                border: OutlineInputBorder(),
-                isDense: true,
+            _bundledFinetunedLlmTile(bundledFile, activePath),
+            for (final file in extraGgufs) _localGgufTile(file, activePath),
+            const SizedBox(height: 4),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.tonalIcon(
+                onPressed: _importingLocal || _workingPath != null
+                    ? null
+                    : _importLocalModelSheet,
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
+                label: Text(
+                  _importingLocal
+                      ? 'Importing local file…'
+                      : 'Import Local Model (.gguf / .onnx)',
+                ),
               ),
             ),
-            const SizedBox(height: 8),
-            if (_downloadingModelId == 'custom')
-              _progressRow(progress)
-            else
-              OutlinedButton.icon(
-                onPressed: busy || _workingPath != null
-                    ? null
-                    : () {
-                        final rawUrl = _customUrlController.text.trim();
-                        final parsed = Uri.tryParse(rawUrl);
-                        if (parsed == null || parsed.scheme != 'https' || parsed.pathSegments.isEmpty) {
-                          _setStatus('Enter a valid https:// link ending in .gguf.', isError: true);
-                          return;
-                        }
-                        final name = parsed.pathSegments.last.isNotEmpty
-                            ? parsed.pathSegments.last
-                            : 'custom-model.gguf';
-                        _downloadGguf(
-                          id: 'custom',
-                          label: name,
-                          url: rawUrl,
-                          fileName: name.toLowerCase().endsWith('.gguf') ? name : '$name.gguf',
-                        );
-                      },
-                icon: const Icon(Icons.link, size: 16),
-                label: const Text('Download link & Connect'),
-              ),
           ],
         ),
       ),
     );
   }
 
-  Widget _llmItemCard(
-    RecommendedGgufModel item, {
-    required DeviceSnapshot? device,
-    required bool busy,
-    required double? progress,
-  }) {
-    final existingFile = _findLlmFileByName(item.fileName);
-    final isDownloaded = existingFile != null;
-    final isConnected = isDownloaded &&
+  Widget _bundledFinetunedLlmTile(File? file, String? activePath) {
+    final exists = file != null;
+    final isConnected = exists &&
         _selectedModelPath != null &&
-        p.normalize(_selectedModelPath!) == p.normalize(existingFile.path);
-    final isDownloading = _downloadingModelId == item.id;
-    final metadata = existingFile != null ? _metadata[existingFile.path] : null;
-    final assessment = existingFile != null ? _assessments[existingFile.path] : null;
+        p.normalize(_selectedModelPath!) == p.normalize(file.path);
+    final isLoaded = exists &&
+        activePath != null &&
+        p.normalize(activePath) == p.normalize(file.path);
+    final isBusyHere = exists && _workingPath == file.path;
+    final metadata = exists ? _metadata[file.path] : null;
+    final assessment = exists ? _assessments[file.path] : null;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -764,44 +927,64 @@ class _ModelsScreenState extends State<ModelsScreen> {
       decoration: BoxDecoration(
         color: NoryxTheme.surfaceAlt,
         borderRadius: BorderRadius.circular(12),
-        border: isConnected
+        border: (isLoaded || isConnected)
             ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45))
-            : null,
+            : Border.all(color: NoryxTheme.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Expanded(
-                child: Text(item.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+              const Expanded(
+                child: Text(
+                  kFinetunedLocalModelName,
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                ),
               ),
-              if (isConnected)
+              if (isLoaded)
+                _miniChip('LOADED · READY', NoryxTheme.success)
+              else if (isConnected)
                 _miniChip('CONNECTED', NoryxTheme.success)
-              else if (isDownloaded)
-                _miniChip('DOWNLOADED', NoryxTheme.ink),
+              else if (exists)
+                _miniChip('INSTALLED', NoryxTheme.ink)
+              else
+                _miniChip('PENDING', NoryxTheme.warning),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              _miniChip('27-INTENT FINETUNED', NoryxTheme.cyan),
+              _miniChip('BUNDLED OFFLINE', NoryxTheme.ink),
+              if (exists) _miniChip('SHA-256 VERIFIED', NoryxTheme.success),
+            ],
+          ),
+          const SizedBox(height: 6),
           Text(
-            '${_size(item.approxSizeBytes)} · ${item.license} · ${item.languages}',
+            '${_size(kFinetunedLocalModelSizeBytes)} · English · Hindi · Hinglish · Marathi',
             style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
           ),
-          if (device != null) ...[
+          if (_device != null) ...[
             const SizedBox(height: 4),
             Text(
-              item.fitLabel(
-                totalRamBytes: device.totalRamBytes,
-                availableRamBytes: device.availableRamBytes,
-              ),
+              _finetunedFitLabel(_device!),
               style: const TextStyle(color: NoryxTheme.cyan, fontSize: 10, fontWeight: FontWeight.w700),
             ),
           ],
           const SizedBox(height: 4),
-          Text(item.summary, style: const TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.3)),
+          const Text(
+            'Bundled 27-intent JSON router + UI-agent GGUF. Confirmation and safety gates remain hard-enforced by ActionSecurityService.',
+            style: TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.3),
+          ),
           if (metadata != null) ...[
             const SizedBox(height: 6),
-            _ReportLine('GGUF', 'v${metadata.version} · ${metadata.architecture ?? "?"} · ${metadata.quantizationLabel} · ctx ${metadata.contextLength ?? "?"}'),
+            _ReportLine(
+              'GGUF',
+              'v${metadata.version} · ${metadata.architecture ?? "?"} · ${metadata.quantizationLabel} · ctx ${metadata.contextLength ?? "?"}',
+            ),
           ],
           if (assessment != null) ...[
             const SizedBox(height: 4),
@@ -814,85 +997,101 @@ class _ModelsScreenState extends State<ModelsScreen> {
               ),
             ),
           ],
+          if (isBusyHere) ...[
+            const SizedBox(height: 8),
+            const LinearProgressIndicator(minHeight: 2),
+          ],
           const SizedBox(height: 8),
-          if (isDownloading)
-            _progressRow(progress)
-          else if (isConnected)
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: busy || _workingPath != null ? null : () => _inspectGguf(existingFile),
-                  icon: const Icon(Icons.fact_check_outlined, size: 16),
-                  label: const Text('Inspect'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: busy || _workingPath != null ? null : _clearSelectedLlm,
-                  icon: const Icon(Icons.link_off, size: 16),
-                  label: const Text('Disconnect'),
-                ),
-                TextButton.icon(
-                  onPressed: busy || _workingPath != null ? null : () => _deleteGguf(existingFile, item.name),
-                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
-                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
-                ),
-              ],
-            )
-          else if (isDownloaded)
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                FilledButton.tonalIcon(
-                  onPressed: busy || _workingPath != null
-                      ? null
-                      : () => _connectExistingGguf(existingFile, displayName: item.name),
-                  icon: const Icon(Icons.offline_bolt_outlined, size: 16),
-                  label: const Text('Connect'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: busy || _workingPath != null ? null : () => _inspectGguf(existingFile),
-                  icon: const Icon(Icons.fact_check_outlined, size: 16),
-                  label: const Text('Inspect'),
-                ),
-                TextButton.icon(
-                  onPressed: busy || _workingPath != null ? null : () => _deleteGguf(existingFile, item.name),
-                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
-                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
-                ),
-              ],
+          if (!exists)
+            OutlinedButton.icon(
+              onPressed: _workingPath != null ? null : _verifyOrRestoreBundled,
+              icon: const Icon(Icons.inventory_2_outlined, size: 16),
+              label: const Text('Install from APK'),
             )
           else
-            FilledButton.tonalIcon(
-              onPressed: busy || _workingPath != null
-                  ? null
-                  : () => _downloadGguf(
-                        id: item.id,
-                        label: item.name,
-                        url: item.downloadUrl,
-                        fallbackUrls: item.fallbackUrls,
-                        fileName: item.fileName,
-                      ),
-              icon: const Icon(Icons.download_outlined, size: 16),
-              label: const Text('Download & Connect'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (isLoaded)
+                  FilledButton.tonalIcon(
+                    onPressed: _workingPath != null ? null : _unload,
+                    icon: const Icon(Icons.eject, size: 16),
+                    label: const Text('Unload'),
+                  )
+                else
+                  FilledButton.icon(
+                    onPressed: _workingPath != null
+                        ? null
+                        : () => _loadIntoRam(file, displayName: kFinetunedLocalModelName),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                    label: const Text('Load'),
+                  ),
+                if (!isConnected)
+                  OutlinedButton.icon(
+                    onPressed: _workingPath != null
+                        ? null
+                        : () => _connectExistingGguf(file, displayName: kFinetunedLocalModelName),
+                    icon: const Icon(Icons.offline_bolt_outlined, size: 16),
+                    label: const Text('Connect'),
+                  )
+                else
+                  OutlinedButton.icon(
+                    onPressed: _workingPath != null ? null : _clearSelectedLlm,
+                    icon: const Icon(Icons.link_off, size: 16),
+                    label: const Text('Disconnect'),
+                  ),
+                OutlinedButton.icon(
+                  onPressed: _workingPath != null ? null : () => _inspectGguf(file),
+                  icon: const Icon(Icons.fact_check_outlined, size: 16),
+                  label: const Text('Inspect'),
+                ),
+                TextButton.icon(
+                  onPressed: _workingPath != null
+                      ? null
+                      : () => _deleteGguf(file, kFinetunedLocalModelName, isBundled: true),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
             ),
         ],
       ),
     );
   }
 
-  Widget _customGgufCard(File file) {
+  String _finetunedFitLabel(DeviceSnapshot device) {
+    const minReserve = 1280 * 1024 * 1024;
+    final twentyPct = (device.totalRamBytes * 0.20).ceil();
+    final reserve = twentyPct > minReserve ? twentyPct : minReserve;
+    final usable = device.availableRamBytes > 0 ? device.availableRamBytes - reserve : 0;
+    const peak = kFinetunedLocalModelEstimatedPeakRamBytes;
+    final peakGiB = (peak / (1024 * 1024 * 1024)).toStringAsFixed(1);
+    if (device.availableRamBytes > 0 && peak > usable) {
+      final needGiB = ((peak + reserve) / (1024 * 1024 * 1024)).toStringAsFixed(1);
+      return 'Needs ~$needGiB GiB free RAM (close apps first)';
+    }
+    return 'Ultra-light · Ready now (~$peakGiB GiB peak)';
+  }
+
+  Widget _localGgufTile(File file, String? activePath) {
     final name = p.basename(file.path);
     final isConnected = _selectedModelPath != null &&
         p.normalize(_selectedModelPath!) == p.normalize(file.path);
+    final isLoaded = activePath != null &&
+        p.normalize(activePath) == p.normalize(file.path);
+    final isBusyHere = _workingPath == file.path;
+    final metadata = _metadata[file.path];
+
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: NoryxTheme.surfaceAlt,
         borderRadius: BorderRadius.circular(12),
-        border: isConnected ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45)) : null,
+        border: (isLoaded || isConnected)
+            ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45))
+            : Border.all(color: NoryxTheme.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -900,22 +1099,54 @@ class _ModelsScreenState extends State<ModelsScreen> {
           Row(
             children: [
               Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12))),
-              _miniChip(isConnected ? 'CONNECTED' : 'DOWNLOADED', isConnected ? NoryxTheme.success : NoryxTheme.ink),
+              _miniChip(
+                isLoaded
+                    ? 'LOADED · READY'
+                    : isConnected
+                        ? 'CONNECTED'
+                        : 'LOCAL IMPORT',
+                (isLoaded || isConnected) ? NoryxTheme.success : NoryxTheme.ink,
+              ),
             ],
           ),
+          const SizedBox(height: 4),
           FutureBuilder<int>(
             future: _fileSize(file),
             builder: (context, snap) => Text(
-              snap.hasData ? _size(snap.data!) : 'Reading size…',
+              snap.hasData ? '${_size(snap.data!)} · Local GGUF' : 'Reading size…',
               style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
             ),
           ),
+          if (metadata != null) ...[
+            const SizedBox(height: 4),
+            _ReportLine(
+              'GGUF',
+              'v${metadata.version} · ${metadata.architecture ?? "?"} · ${metadata.quantizationLabel} · ctx ${metadata.contextLength ?? "?"}',
+            ),
+          ],
+          if (isBusyHere) ...[
+            const SizedBox(height: 6),
+            const LinearProgressIndicator(minHeight: 2),
+          ],
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
+            runSpacing: 6,
             children: [
-              if (!isConnected)
+              if (isLoaded)
                 FilledButton.tonalIcon(
+                  onPressed: _workingPath != null ? null : _unload,
+                  icon: const Icon(Icons.eject, size: 16),
+                  label: const Text('Unload'),
+                )
+              else
+                FilledButton.icon(
+                  onPressed: _workingPath != null ? null : () => _loadIntoRam(file),
+                  icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                  label: const Text('Load'),
+                ),
+              if (!isConnected)
+                OutlinedButton.icon(
                   onPressed: _workingPath != null ? null : () => _connectExistingGguf(file),
                   icon: const Icon(Icons.offline_bolt_outlined, size: 16),
                   label: const Text('Connect'),
@@ -937,17 +1168,18 @@ class _ModelsScreenState extends State<ModelsScreen> {
     );
   }
 
-  Widget _roleCatalogCard({
+  Widget _roleSectionCard({
     required ModelRole role,
     required String badge,
     required Color badgeColor,
     required String subtitle,
   }) {
-    final entries = catalogEntriesForRole(role);
-    final busy = _downloadingModelId != null;
-    final progress = _downloadTotalBytes > 0
-        ? (_downloadReceivedBytes / _downloadTotalBytes).clamp(0.0, 1.0)
-        : null;
+    final localVoiceEntries = localBundledVoiceEntriesForRole(role);
+    final entries = catalogEntriesForRole(role)
+        .where((e) =>
+            BundledModelBootstrapper.bundledModelIds.contains(e.id) ||
+            _installedIds.contains(e.id))
+        .toList(growable: false);
 
     return Card(
       child: Padding(
@@ -959,23 +1191,25 @@ class _ModelsScreenState extends State<ModelsScreen> {
             const SizedBox(height: 6),
             Text(subtitle, style: const TextStyle(color: NoryxTheme.muted, fontSize: 11, height: 1.35)),
             const SizedBox(height: 10),
-            for (final entry in entries)
-              _roleItemCard(entry, busy: busy, progress: progress),
+            if (localVoiceEntries.isEmpty && entries.isEmpty)
+              const Text(
+                'No local model installed for this role yet. Tap Verify / Restore Bundled above or import a local file.',
+                style: TextStyle(color: NoryxTheme.muted, fontSize: 11),
+              )
+            else ...[
+              for (final entry in localVoiceEntries) _localVoiceItemCard(entry),
+              for (final entry in entries) _roleItemCard(entry),
+            ],
           ],
         ),
       ),
     );
   }
 
-  Widget _roleItemCard(
-    ModelCatalogEntry entry, {
-    required bool busy,
-    required double? progress,
-  }) {
-    final isDownloaded = _installedIds.contains(entry.id);
-    final isConnected = isDownloaded &&
-        (entry.role == ModelRole.kws || _selectedRoleIds[entry.role] == entry.id);
-    final isDownloading = _downloadingModelId == entry.id;
+  Widget _localVoiceItemCard(LocalBundledVoiceMetadata entry) {
+    final isInstalled = _installedIds.contains(entry.id);
+    final isConnected = isInstalled && _selectedRoleIds[entry.role] == entry.id;
+    final isKokoroV1 = entry.id == kBundledKokoroV1EnId;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -985,7 +1219,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         borderRadius: BorderRadius.circular(12),
         border: isConnected
             ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45))
-            : null,
+            : Border.all(color: NoryxTheme.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -996,9 +1230,113 @@ class _ModelsScreenState extends State<ModelsScreen> {
                 child: Text(entry.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
               ),
               if (isConnected)
-                _miniChip('CONNECTED', NoryxTheme.success)
-              else if (isDownloaded)
-                _miniChip('DOWNLOADED', NoryxTheme.ink),
+                _miniChip('ACTIVE', NoryxTheme.success)
+              else if (isInstalled)
+                _miniChip('INSTALLED', NoryxTheme.ink)
+              else
+                _miniChip('PENDING', NoryxTheme.warning),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${_size(entry.sizeBytes)} · ${entry.license} · ${entry.languages}',
+            style: const TextStyle(color: NoryxTheme.muted, fontSize: 10),
+          ),
+          const SizedBox(height: 4),
+          Text(entry.summary, style: const TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.3)),
+          if (isKokoroV1 && isConnected) ...[
+            const SizedBox(height: 8),
+            ValueListenableBuilder<int>(
+              valueListenable: NoryxTtsService.instance.kokoroSpeakerId,
+              builder: (_, activeSid, _) => Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final v in kKokoroVoiceOptions)
+                    ChoiceChip(
+                      label: Text(v.shortLabel, style: const TextStyle(fontSize: 11)),
+                      selected: activeSid == v.sid,
+                      onSelected: (_) async {
+                        await NoryxTtsService.instance.setKokoroVoice(v.sid);
+                        _setStatus('Voice set to Kokoro v1.0 ${v.label}.');
+                      },
+                      visualDensity: VisualDensity.compact,
+                    ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          if (isConnected)
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                _miniChip('SHA-256 VERIFIED · OFFLINE', NoryxTheme.success),
+                TextButton.icon(
+                  onPressed: _workingPath != null ? null : () => _deleteLocalVoiceModel(entry),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Remove', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            )
+          else if (isInstalled)
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: _workingPath != null ? null : () => _connectLocalVoiceModel(entry),
+                  icon: const Icon(Icons.offline_bolt_outlined, size: 16),
+                  label: Text(entry.role == ModelRole.tts ? 'Use voice' : 'Select'),
+                ),
+                TextButton.icon(
+                  onPressed: _workingPath != null ? null : () => _deleteLocalVoiceModel(entry),
+                  icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                  label: const Text('Remove', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            )
+          else
+            OutlinedButton.icon(
+              onPressed: _workingPath != null ? null : _verifyOrRestoreBundled,
+              icon: const Icon(Icons.inventory_2_outlined, size: 16),
+              label: const Text('Restore from APK'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _roleItemCard(ModelCatalogEntry entry) {
+    final isInstalled = _installedIds.contains(entry.id);
+    final isConnected = isInstalled &&
+        (entry.role == ModelRole.kws || _selectedRoleIds[entry.role] == entry.id);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: NoryxTheme.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        border: isConnected
+            ? Border.all(color: NoryxTheme.success.withValues(alpha: 0.45))
+            : Border.all(color: NoryxTheme.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(entry.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+              ),
+              if (isConnected)
+                _miniChip('ACTIVE', NoryxTheme.success)
+              else if (isInstalled)
+                _miniChip('INSTALLED', NoryxTheme.ink)
+              else
+                _miniChip('PENDING', NoryxTheme.warning),
             ],
           ),
           const SizedBox(height: 4),
@@ -1009,80 +1347,51 @@ class _ModelsScreenState extends State<ModelsScreen> {
           const SizedBox(height: 4),
           Text(entry.summary, style: const TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.3)),
           const SizedBox(height: 8),
-          if (isDownloading)
-            _progressRow(progress)
-          else if (isConnected)
+          if (isConnected)
             Wrap(
               spacing: 8,
+              runSpacing: 6,
               children: [
                 _miniChip(
                   entry.role == ModelRole.kws
                       ? 'READY IN SECURITY CENTRE'
-                      : 'SHA-256 VERIFIED · STORED',
+                      : 'SHA-256 VERIFIED · OFFLINE',
                   NoryxTheme.success,
                 ),
                 TextButton.icon(
-                  onPressed: busy || _workingPath != null ? null : () => _deleteRoleModel(entry),
+                  onPressed: _workingPath != null ? null : () => _deleteRoleModel(entry),
                   icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
-                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                  label: const Text('Remove', style: TextStyle(color: Colors.redAccent)),
                 ),
               ],
             )
-          else if (isDownloaded)
+          else if (isInstalled)
             Wrap(
               spacing: 8,
+              runSpacing: 6,
               children: [
                 FilledButton.tonalIcon(
-                  onPressed: busy || _workingPath != null ? null : () => _connectExistingRoleModel(entry),
+                  onPressed: _workingPath != null ? null : () => _connectExistingRoleModel(entry),
                   icon: const Icon(Icons.offline_bolt_outlined, size: 16),
-                  label: const Text('Connect'),
+                  label: Text(entry.role == ModelRole.tts ? 'Use voice' : 'Select'),
                 ),
                 TextButton.icon(
-                  onPressed: busy || _workingPath != null ? null : () => _deleteRoleModel(entry),
+                  onPressed: _workingPath != null ? null : () => _deleteRoleModel(entry),
                   icon: const Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
-                  label: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                  label: const Text('Remove', style: TextStyle(color: Colors.redAccent)),
                 ),
               ],
             )
           else
-            FilledButton.tonalIcon(
-              onPressed: busy || _workingPath != null ? null : () => _downloadRoleModel(entry),
-              icon: const Icon(Icons.download_outlined, size: 16),
-              label: const Text('Download & Connect'),
+            OutlinedButton.icon(
+              onPressed: _workingPath != null ? null : _verifyOrRestoreBundled,
+              icon: const Icon(Icons.inventory_2_outlined, size: 16),
+              label: const Text('Restore from APK'),
             ),
         ],
       ),
     );
   }
-
-  Widget _progressRow(double? progress) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (_downloadPhase.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(_downloadPhase, style: const TextStyle(fontSize: 10, color: NoryxTheme.cyan)),
-            ),
-          LinearProgressIndicator(value: progress),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  _downloadTotalBytes > 0
-                      ? '${_size(_downloadReceivedBytes)} / ${_size(_downloadTotalBytes)} (${((progress ?? 0) * 100).toStringAsFixed(0)}%)'
-                      : '${_size(_downloadReceivedBytes)} downloaded…',
-                  style: const TextStyle(fontSize: 11, color: NoryxTheme.muted),
-                ),
-              ),
-              TextButton(
-                onPressed: () => setState(() => _cancelDownload = true),
-                child: const Text('Cancel'),
-              ),
-            ],
-          ),
-        ],
-      );
 
   Widget _sectionHeader(String title, {required String badge, required Color badgeColor}) => Row(
         children: [
@@ -1208,11 +1517,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
               ),
               SizedBox(height: 6),
               Text(
-                '• Zero automatic downloads: every file transfers only when you tap Download & Connect over HTTPS.\n'
-                '• SHA-256 verified before commit: mismatched or HTML/error payloads are rejected atomically.\n'
-                '• Text-only local LLM: no access to calls, SMS, email, contacts, apps, or settings.\n'
+                '• 100% offline APK bundle: zero remote model downloads, zero external mirrors, zero telemetry.\n'
+                '• SHA-256 verified before install/load: tampered or truncated files are rejected atomically.\n'
+                '• Model outputs never execute calls, SMS, emails, payments, or deletions directly — ActionSecurityService enforces confirmation.\n'
                 '• Speaker matching is personalization only — never authentication or call authorization.\n'
-                '• No silent Gemini cloud fallback and zero telemetry.',
+                '• No silent Gemini cloud fallback while listening or running local commands.',
                 style: TextStyle(color: NoryxTheme.inkSecondary, fontSize: 11, height: 1.45),
               ),
             ],
