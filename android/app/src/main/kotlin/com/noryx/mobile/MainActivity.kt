@@ -48,6 +48,11 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onResume() {
         super.onResume()
         NoryxVoiceChannelHost.get(applicationContext).setActivityResumed(this, true)
+        if (!VoiceCaptureService.hasActiveCapture()) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(6301)
+            manager.cancel(wakeNotificationId)
+        }
         // Reconcile any alarm registrations missed by an interrupted boot broadcast.
         try {
             ReminderScheduler.reschedulePending(this, afterBoot = false)
