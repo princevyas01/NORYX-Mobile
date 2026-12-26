@@ -623,10 +623,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
             const SizedBox(height: 12),
             _roleSectionCard(
               role: ModelRole.kws,
-              badge: 'COLD-ROBUST KWS',
+              badge: 'HEY JARVIS KWS',
               badgeColor: NoryxTheme.success,
               subtitle:
-                  'Zipformer2 GigaSpeech 3.3M with 23 verified "HEY NORYX" variants including cold/blocked-nose shifts. Runs locally in Security Centre & Home.',
+                  'Zipformer2 GigaSpeech 3.3M with 27 verified "HEY JARVIS" / "JARVIS" variants (15/15 hits, 0/14 false triggers offline).',
             ),
             const SizedBox(height: 12),
             _roleSectionCard(
@@ -639,10 +639,10 @@ class _ModelsScreenState extends State<ModelsScreen> {
             const SizedBox(height: 12),
             _roleSectionCard(
               role: ModelRole.asr,
-              badge: 'DISTIL-SMALL + MOONSHINE',
+              badge: 'WHISPER DISTIL-SMALL EN',
               badgeColor: NoryxTheme.success,
               subtitle:
-                  'Whisper Distil-Small EN is default (16.76% real Indian-accent WER, 13.45% noisy, 4.33% clean). Switch to Moonshine Base EN for faster clean-room replies.',
+                  'Whisper Distil-Small EN is the sole bundled ASR default (16.76% real Indian-accent WER, 13.45% noisy, 4.33% clean).',
             ),
             const SizedBox(height: 12),
             _roleSectionCard(
