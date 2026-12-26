@@ -4,6 +4,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../core/models/noryx_state.dart';
 import '../../core/services/android_bridge.dart';
 import '../../core/services/noryx_voice_assistant_service.dart';
+import '../../core/services/permission_service.dart';
 import '../../core/theme/noryx_theme.dart';
 import '../chat/chat_screen.dart';
 import '../contacts/saved_contacts_screen.dart';
@@ -25,6 +26,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _loading = true;
   bool _canFullScreen = true;
   bool _ignoringBattery = true;
+  bool _canExactAlarms = true;
+  bool _accessibilityOn = true;
+  bool _canDrawOverlays = true;
+  bool _hasMissingRuntimePerms = false;
+  bool _requestingAllPerms = false;
+  bool _promptedBgOnArm = false;
 
   @override
   void initState() {
@@ -50,13 +57,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _checkBackgroundReadiness() async {
     try {
       final r = await AndroidBridge().getBackgroundReadiness();
+      final st = await PermissionService().statuses();
+      final missingRuntime = st.values.any((s) => !s.isGranted);
       if (mounted) {
         setState(() {
           _canFullScreen = r.canUseFullScreenIntent;
           _ignoringBattery = r.ignoringBatteryOptimizations;
+          _canExactAlarms = r.canScheduleExactAlarms;
+          _accessibilityOn = r.accessibilityEnabled;
+          _canDrawOverlays = r.canDrawOverlays;
+          _hasMissingRuntimePerms = missingRuntime;
         });
       }
     } catch (_) {}
+  }
+
+  Future<void> _grantAllPermissions() async {
+    if (_requestingAllPerms) return;
+    setState(() => _requestingAllPerms = true);
+    try {
+      await PermissionService().requestAllNeeded();
+      await _checkBackgroundReadiness();
+    } finally {
+      if (mounted) setState(() => _requestingAllPerms = false);
+    }
   }
 
   Future<void> _load() async {
@@ -90,6 +114,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     try {
       await voice.armWakeAssistant();
+      if (!_ignoringBattery && !_promptedBgOnArm) {
+        _promptedBgOnArm = true;
+        try {
+          await AndroidBridge().openBatterySettings();
+        } catch (_) {}
+      }
     } catch (error) {
       if (mounted) {
         final msg = '$error';
@@ -295,7 +325,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         ),
         const SizedBox(height: 12),
-        if (!_canFullScreen || !_ignoringBattery)
+        if (!_canFullScreen ||
+            !_ignoringBattery ||
+            !_canExactAlarms ||
+            !_canDrawOverlays ||
+            _hasMissingRuntimePerms ||
+            !_accessibilityOn)
           Container(
             margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(12),
@@ -308,12 +343,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'Background & lock-screen setup needed',
+                  'Permissions needed for Home-screen & lock-screen wake',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: NoryxTheme.ink),
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'Android / ColorOS is currently blocking lock-screen alerts or freezing NORYX in the background.',
+                  'Enable Display over other apps so "Hey NORYX" pops up on your Android Home Screen without opening the app manually, plus Battery & runtime permissions.',
                   style: TextStyle(fontSize: 11, color: NoryxTheme.inkSecondary, height: 1.3),
                 ),
                 const SizedBox(height: 8),
@@ -321,17 +356,48 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   spacing: 8,
                   runSpacing: 6,
                   children: [
-                    if (!_canFullScreen)
+                    if (_hasMissingRuntimePerms || !_canDrawOverlays || !_ignoringBattery)
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: NoryxTheme.ink,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: _requestingAllPerms ? null : _grantAllPermissions,
+                        icon: const Icon(Icons.verified_user_outlined, size: 16),
+                        label: Text(
+                          _requestingAllPerms ? 'Asking…' : 'Grant all permissions',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    if (!_canDrawOverlays)
                       FilledButton.tonalIcon(
-                        onPressed: () => AndroidBridge().openFullScreenIntentSettings(),
-                        icon: const Icon(Icons.fullscreen, size: 16),
-                        label: const Text('Allow Full-Screen Alerts', style: TextStyle(fontSize: 11)),
+                        onPressed: () => AndroidBridge().openOverlaySettings(),
+                        icon: const Icon(Icons.layers_outlined, size: 16),
+                        label: const Text('Display over other apps', style: TextStyle(fontSize: 11)),
                       ),
                     if (!_ignoringBattery)
                       FilledButton.tonalIcon(
                         onPressed: () => AndroidBridge().openBatterySettings(),
                         icon: const Icon(Icons.battery_saver, size: 16),
                         label: const Text('Allow Background Activity', style: TextStyle(fontSize: 11)),
+                      ),
+                    if (!_canFullScreen)
+                      FilledButton.tonalIcon(
+                        onPressed: () => AndroidBridge().openFullScreenIntentSettings(),
+                        icon: const Icon(Icons.fullscreen, size: 16),
+                        label: const Text('Full-Screen Alerts', style: TextStyle(fontSize: 11)),
+                      ),
+                    if (!_canExactAlarms)
+                      FilledButton.tonalIcon(
+                        onPressed: () => AndroidBridge().openExactAlarmSettings(),
+                        icon: const Icon(Icons.alarm, size: 16),
+                        label: const Text('Exact Alarms', style: TextStyle(fontSize: 11)),
+                      ),
+                    if (!_accessibilityOn)
+                      FilledButton.tonalIcon(
+                        onPressed: () => AndroidBridge().openAccessibilitySettings(),
+                        icon: const Icon(Icons.accessibility_new, size: 16),
+                        label: const Text('Accessibility', style: TextStyle(fontSize: 11)),
                       ),
                   ],
                 ),
