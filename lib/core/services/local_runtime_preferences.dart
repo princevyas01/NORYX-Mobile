@@ -89,6 +89,9 @@ class LocalRuntimePreferences {
   static const _tokensKey = 'local_runtime_max_tokens';
   static const _gpuKey = 'local_runtime_gpu_mode';
   static const _selectedModelKey = 'local_runtime_selected_model_path';
+  static const _kokoroSpeakerIdKey = 'local_runtime_kokoro_speaker_id';
+  static const Set<int> validKokoroSpeakerIds = {2, 3, 9, 16, 26};
+  static const int defaultKokoroSpeakerId = 3; // af_heart
 
   final KeyValueStorage _storage;
   final ValueNotifier<String?> selectedModelPathListenable = ValueNotifier<String?>(null);
@@ -97,6 +100,7 @@ class LocalRuntimePreferences {
   String? _cachedSelectedModelPath;
   bool _selectedModelLoaded = false;
   final Map<ModelRole, String?> _cachedRoleModels = {};
+  int? _cachedKokoroSpeakerId;
 
   /// Last non-fatal storage recovery warning (shown transparently in Model Manager).
   String? lastStorageWarning;
@@ -106,6 +110,7 @@ class LocalRuntimePreferences {
     _cachedSelectedModelPath = null;
     _selectedModelLoaded = false;
     _cachedRoleModels.clear();
+    _cachedKokoroSpeakerId = null;
   }
 
   Future<String?> _safeRead(String key) async {
@@ -234,6 +239,24 @@ class LocalRuntimePreferences {
       value.gpuMode == GpuMode.cpuOnly ? 'cpu' : 'auto',
     );
     _cachedConfig = value;
+  }
+
+  Future<int> readKokoroSpeakerId({bool forceRefresh = false}) async {
+    if (!forceRefresh && _cachedKokoroSpeakerId != null) {
+      return _cachedKokoroSpeakerId!;
+    }
+    final raw = int.tryParse((await _safeRead(_kokoroSpeakerIdKey)) ?? '');
+    final sid = (raw != null && validKokoroSpeakerIds.contains(raw))
+        ? raw
+        : defaultKokoroSpeakerId;
+    _cachedKokoroSpeakerId = sid;
+    return sid;
+  }
+
+  Future<void> saveKokoroSpeakerId(int sid) async {
+    final safe = validKokoroSpeakerIds.contains(sid) ? sid : defaultKokoroSpeakerId;
+    await _safeWrite(_kokoroSpeakerIdKey, '$safe');
+    _cachedKokoroSpeakerId = safe;
   }
 
   /// Drops cached values so tests or manual refreshes re-read from storage.
