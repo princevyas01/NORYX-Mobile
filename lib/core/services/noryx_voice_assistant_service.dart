@@ -353,7 +353,7 @@ Future<void> _asrWorkerMain(Map<String, Object?> args) async {
 ///   WAKE_DETECTED (lock-screen golden particle entity!) ->
 ///   CAPTURING_COMMAND (up to 6s, auto-stops on silence) ->
 ///   VERIFYING_OWNER (real WeSpeaker/3D-Speaker ONNX cosine match if enrolled) ->
-///   RECOGNISING_SPEECH (warm Moonshine Base EN default, or Whisper Base EN Cold/Noisy w/ 45s idle unload) ->
+///   RECOGNISING_SPEECH (warm Whisper Distil-Small EN default for accent+noise, or Moonshine Base EN fast clean w/ 45s idle unload) ->
 ///   EXECUTING (smart normalized ActionRouter, Quick Contacts FIRST, or local Qwen2.5 LLM) ->
 ///   [IF CALL: verbal "Yes / No" confirmation -> direct ACTION_CALL when permitted!] ->
 ///   SPEAKING (Kokoro v1.0 INT8 af_heart + espeak-ng-data + lexicon-us-en.txt, or strictly-offline Android TTS fallback) ->
@@ -419,6 +419,8 @@ class NoryxVoiceAssistantService {
   bool _heardSpeechInCmd = false;
   bool _processingTurn = false;
   int _armedFrameCount = 0;
+  final List<double> _preRollBuffer = [];
+  static const int _preRollMaxSamples = 6400; // ~400 ms at 16 kHz
 
   static const int _sampleRate = 16000;
   static const int _maxCmdSamples = _sampleRate * 8;
@@ -426,6 +428,8 @@ class NoryxVoiceAssistantService {
   static const int _endpointMinSpeechMs = 500;
   static const int _endpointSilenceMs = 900;
   static const int _callConfirmSilenceMs = 650;
+  static const int _postTtsSuppressMs = 1400;
+  static const int _quietTurnCooldownMs = 2500;
 
   @visibleForTesting
   static const int debugMaxCmdSamples = _maxCmdSamples;
@@ -437,6 +441,17 @@ class NoryxVoiceAssistantService {
   static const int debugEndpointSilenceMs = _endpointSilenceMs;
   @visibleForTesting
   static const int debugCallConfirmSilenceMs = _callConfirmSilenceMs;
+  @visibleForTesting
+  static const int debugPostTtsSuppressMs = _postTtsSuppressMs;
+  @visibleForTesting
+  static const int debugQuietTurnCooldownMs = _quietTurnCooldownMs;
+  @visibleForTesting
+  static bool shouldSpeakOwnerFailure({
+    required bool speakReply,
+    required bool isExplicitPtt,
+    required double score,
+  }) =>
+      speakReply && (isExplicitPtt || score > 0);
   @visibleForTesting
   static Float32List trimCommandAudioForTest(Float32List audio) => _trimCommandAudio(audio);
 
@@ -690,7 +705,7 @@ class NoryxVoiceAssistantService {
         duration: const Duration(seconds: 8),
         stopOnSilence: true,
       );
-      await _processCommandAudio(audio);
+      await _processCommandAudio(audio, isExplicitPtt: true);
     } catch (e) {
       holoState.value = AssistantHoloState.error;
       statusText.value = 'Microphone error: $e';
@@ -699,14 +714,21 @@ class NoryxVoiceAssistantService {
     }
   }
 
-  /// Captures one spoken command directly from the Assistant tab and returns
-  /// the transcript + reply so ChatScreen can render it inline and speak it.
+  /// Captures one spoken command directly from the Assistant/Home tab and returns
+  /// the transcript + reply so the screen can render it inline and speak it.
   Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
       captureAndRunChatVoiceTurn() async {
     if (_processingTurn || _capturingCommand) {
       return (transcript: '', reply: 'Already processing a voice turn.', callPrompt: null);
     }
+    final permitted = await _ensureMicAndNotificationPermissions();
+    if (!permitted) {
+      return (transcript: '', reply: lastReply.value, callPrompt: null);
+    }
     _processingTurn = true;
+    lastTranscript.value = '';
+    lastReply.value = '';
+    lastPerfSummary.value = '';
     holoState.value = AssistantHoloState.capturingCommand;
     statusText.value = 'Listening… speak now';
     try {
@@ -714,7 +736,11 @@ class NoryxVoiceAssistantService {
         duration: const Duration(seconds: 8),
         stopOnSilence: true,
       );
-      final outcome = await _evaluateCommandAudio(audio, speakReply: true);
+      final outcome = await _evaluateCommandAudio(
+        audio,
+        speakReply: true,
+        isExplicitPtt: true,
+      );
       return outcome;
     } finally {
       _processingTurn = false;
@@ -832,6 +858,13 @@ class NoryxVoiceAssistantService {
     final suppress = _suppressKwsUntil;
     if (suppress != null && DateTime.now().isBefore(suppress)) return;
 
+    // Keep a ~400 ms pre-roll ring buffer so fast "Hey NORYX, call Mummy"
+    // utterances do not lose their opening syllable when wake fires.
+    _preRollBuffer.addAll(samples);
+    if (_preRollBuffer.length > _preRollMaxSamples) {
+      _preRollBuffer.removeRange(0, _preRollBuffer.length - _preRollMaxSamples);
+    }
+
     if (!_processingTurn && worker.isRunning && worker.pendingFrames < 10) {
       try {
         worker.addPcm(samples);
@@ -866,11 +899,13 @@ class NoryxVoiceAssistantService {
     holoState.value = AssistantHoloState.wakeDetected;
     statusText.value = 'Listening… say your command';
     overlayOpen.value = true;
-    try {
-      await _bridge.triggerWakeOverlay(label: 'Listening… say your command');
-    } catch (_) {}
+    // Never block command capture waiting on UI overlay IPC.
+    unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
 
-    _cmdBuffer.clear();
+    _cmdBuffer
+      ..clear()
+      ..addAll(_preRollBuffer);
+    _preRollBuffer.clear();
     _heardSpeechInCmd = false;
     _cmdStartedAt = DateTime.now();
     _lastSpeechAt = DateTime.now();
@@ -881,15 +916,33 @@ class NoryxVoiceAssistantService {
   Future<void> _speakGuarded(String text) async {
     if (!_tts.voiceRepliesEnabled.value) return;
     final res = await _tts.speak(text);
-    _suppressKwsUntil = DateTime.now().add(const Duration(milliseconds: 700));
+    _suppressKwsUntil = DateTime.now().add(const Duration(milliseconds: _postTtsSuppressMs));
     if (!res.spoken && res.error != null) {
       statusText.value = '${statusText.value}\n(${res.error})';
     }
   }
 
-  Future<void> _processCommandAudio(Float32List audio16k) async {
+  void _applyQuietWakeCooldown() {
+    _preRollBuffer.clear();
+    final until = DateTime.now().add(const Duration(milliseconds: _quietTurnCooldownMs));
+    final current = _suppressKwsUntil;
+    if (current == null || until.isAfter(current)) {
+      _suppressKwsUntil = until;
+    }
+  }
+
+  Future<void> _processCommandAudio(
+    Float32List audio16k, {
+    bool isExplicitPtt = false,
+  }) async {
+    var cancelledSilently = false;
     try {
-      final outcome = await _evaluateCommandAudio(audio16k, speakReply: true);
+      final outcome = await _evaluateCommandAudio(
+        audio16k,
+        speakReply: true,
+        isExplicitPtt: isExplicitPtt,
+      );
+      cancelledSilently = outcome.transcript.isEmpty && outcome.reply.isEmpty;
       if (outcome.callPrompt != null && isArmed.value) {
         _awaitingCallReply = true;
         _cmdBuffer.clear();
@@ -901,16 +954,25 @@ class NoryxVoiceAssistantService {
         statusText.value = 'Say "Yes" to call ${outcome.callPrompt!.selected.name}, or "No" to cancel.';
         return;
       }
+      if (cancelledSilently || (outcome.transcript.isEmpty && !isExplicitPtt)) {
+        _applyQuietWakeCooldown();
+        await dismissOverlay();
+      } else if (!isExplicitPtt && outcome.transcript.isNotEmpty) {
+        // Clear stale "Listening… say your command" wake banner once handled.
+        try { await _bridge.dismissWakeOverlay(); } catch (_) {}
+      }
     } finally {
       audio16k.fillRange(0, audio16k.length, 0);
       if (!_awaitingCallReply) {
         _processingTurn = false;
         audioEnergy.value = 0.0;
         if (isArmed.value) {
-          await Future<void>.delayed(const Duration(milliseconds: 1200));
+          if (!cancelledSilently) {
+            await Future<void>.delayed(const Duration(milliseconds: 1200));
+          }
           if (isArmed.value && !_processingTurn) {
             holoState.value = AssistantHoloState.listening;
-            statusText.value = 'Armed · mic live · say "Hey NORYX"';
+            statusText.value = 'Armed · say "Hey NORYX"';
           }
         }
       }
@@ -927,11 +989,18 @@ class NoryxVoiceAssistantService {
         if (!check.accepted) {
           pendingCall.value = null;
           await _router.cancelCall(pending.request, principal: ActionPrincipal.interactiveUi);
-          const msg = 'Owner voice not recognized. Call cancelled.';
+          final shouldSpeak = check.score > 0;
+          final msg = shouldSpeak
+              ? 'Owner voice not recognized. Call cancelled.'
+              : 'No reply heard. Call cancelled.';
           statusText.value = msg;
-          lastReply.value = msg;
+          lastReply.value = '';
           holoState.value = AssistantHoloState.error;
-          await _speakGuarded(msg);
+          _applyQuietWakeCooldown();
+          if (shouldSpeak) {
+            await _speakGuarded(msg);
+          }
+          await dismissOverlay();
           return;
         }
       }
@@ -976,7 +1045,11 @@ class NoryxVoiceAssistantService {
   }
 
   Future<({String transcript, String reply, PendingVoiceCall? callPrompt})>
-      _evaluateCommandAudio(Float32List audio16k, {required bool speakReply}) async {
+      _evaluateCommandAudio(
+    Float32List audio16k, {
+    required bool speakReply,
+    bool isExplicitPtt = false,
+  }) async {
     final turnWatch = Stopwatch()..start();
     var spkMs = 0;
     var asrMs = 0;
@@ -994,12 +1067,20 @@ class NoryxVoiceAssistantService {
       const msg = 'Offline speech recognition model is not ready yet. Open Model Manager to verify bundled models.';
       statusText.value = msg;
       lastReply.value = msg;
-      if (speakReply) await _speakGuarded(msg);
+      if (speakReply && isExplicitPtt) await _speakGuarded(msg);
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
     final trimmed = _trimCommandAudio(audio16k);
     if (trimmed.length < _sampleRate ~/ 4) {
+      if (!isExplicitPtt) {
+        // Silent/false wake: return cleanly to Armed without loop-speaking.
+        _applyQuietWakeCooldown();
+        lastReply.value = '';
+        holoState.value = isArmed.value ? AssistantHoloState.listening : AssistantHoloState.idle;
+        statusText.value = isArmed.value ? 'Armed · say "Hey NORYX"' : 'Stopped · microphone off';
+        return (transcript: '', reply: '', callPrompt: null);
+      }
       holoState.value = AssistantHoloState.error;
       const msg = 'I didn’t hear anything. Try speaking a bit louder.';
       statusText.value = msg;
@@ -1050,13 +1131,31 @@ class NoryxVoiceAssistantService {
         if (asrFuture != null) {
           unawaited(asrFuture.catchError((_) => ''));
         }
+        final speakOwnerErr = shouldSpeakOwnerFailure(
+          speakReply: speakReply,
+          isExplicitPtt: isExplicitPtt,
+          score: check.score,
+        );
+        // If score <= 0 on a wake-triggered turn (not enough speech / silence),
+        // cancel quietly back to Armed so it NEVER loops speaking aloud.
+        if (check.score <= 0 && !isExplicitPtt) {
+          _applyQuietWakeCooldown();
+          lastReply.value = '';
+          holoState.value = isArmed.value ? AssistantHoloState.listening : AssistantHoloState.idle;
+          statusText.value = isArmed.value ? 'Armed · say "Hey NORYX"' : check.reason;
+          return (transcript: '', reply: '', callPrompt: null);
+        }
         holoState.value = AssistantHoloState.error;
         final msg = check.score <= 0
             ? check.reason
             : 'I didn’t recognize your voice.';
         statusText.value = msg;
-        lastReply.value = msg;
-        if (speakReply) await _speakGuarded(msg);
+        lastReply.value = '';
+        if (speakOwnerErr) {
+          await _speakGuarded(msg);
+        } else {
+          _applyQuietWakeCooldown();
+        }
         return (transcript: '', reply: msg, callPrompt: null);
       }
     }
@@ -1066,7 +1165,7 @@ class NoryxVoiceAssistantService {
       const msg = 'Offline speech recognition model is not ready yet. Open Model Manager to verify bundled models.';
       statusText.value = msg;
       lastReply.value = msg;
-      if (speakReply) await _speakGuarded(msg);
+      if (speakReply && isExplicitPtt) await _speakGuarded(msg);
       return (transcript: '', reply: msg, callPrompt: null);
     }
 
@@ -1074,10 +1173,17 @@ class NoryxVoiceAssistantService {
     final transcript = ActionRouter.normalizeSpokenCommand(rawTranscript);
     lastTranscript.value = rawTranscript.trim();
     if (transcript.isEmpty) {
+      if (!isExplicitPtt) {
+        _applyQuietWakeCooldown();
+        lastReply.value = '';
+        holoState.value = isArmed.value ? AssistantHoloState.listening : AssistantHoloState.idle;
+        statusText.value = isArmed.value ? 'Armed · say "Hey NORYX"' : 'Stopped · microphone off';
+        return (transcript: '', reply: '', callPrompt: null);
+      }
       holoState.value = AssistantHoloState.error;
       const msg = 'Sorry, I didn’t catch that.';
       statusText.value = msg;
-      lastReply.value = msg;
+      lastReply.value = '';
       var emptyTtsMs = 0;
       if (speakReply) {
         final ttsSw = Stopwatch()..start();
@@ -1433,6 +1539,7 @@ class NoryxVoiceAssistantService {
     _armedFrameCount = 0;
     pendingCall.value = null;
     _cmdBuffer.clear();
+    _preRollBuffer.clear();
     audioEnergy.value = 0.0;
     holoState.value = AssistantHoloState.idle;
     statusText.value = 'Stopped · microphone off';
