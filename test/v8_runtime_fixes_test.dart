@@ -142,4 +142,22 @@ void main() {
       GeminiService.externalPrivacyLock = prev;
     }
   });
+
+  test('hands-free Quick Contacts calling defaults on, persists toggles, and recovers corrupt storage', () async {
+    final fake = _FakeStorage();
+    final prefs = LocalRuntimePreferences.forTesting(fake);
+
+    expect(await prefs.readHandsFreeQuickCall(), isTrue);
+
+    await prefs.saveHandsFreeQuickCall(false);
+    expect(await prefs.readHandsFreeQuickCall(forceRefresh: true), isFalse);
+
+    await prefs.saveHandsFreeQuickCall(true);
+    expect(await prefs.readHandsFreeQuickCall(forceRefresh: true), isTrue);
+
+    fake.corruptKeys.add('local_runtime_hands_free_quick_call');
+    prefs.clearMemoryCache();
+    expect(await prefs.readHandsFreeQuickCall(), isTrue);
+    expect(fake.deletedKeys, contains('local_runtime_hands_free_quick_call'));
+  });
 }
