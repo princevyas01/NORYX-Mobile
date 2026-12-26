@@ -13,7 +13,7 @@ import '../models/speaker_model_pack.dart';
 
 /// Prompts adapted directly from desktop j2.0 speaker_verification.py.
 const List<String> kOwnerEnrollmentPrompts = [
-  'Hey NORYX, stay completely local on my phone.',
+  'Hey Jarvis, stay completely local on my phone.',
   'Open WhatsApp and check my battery status.',
   'Create a quick note about my project meeting.',
   'Turn on Bluetooth settings at normal speaking speed.',
@@ -227,8 +227,8 @@ class OwnerVoiceService {
   static const int sampleRate = 16000;
   static const double minEnrollVoicedSeconds = 0.85;
   static const double minVerifyVoicedSeconds = 0.35;
-  static const double defaultThreshold = 0.40;
-  static const double minSampleConsistency = 0.45;
+  static const double defaultThreshold = 0.30;
+  static const double minSampleConsistency = 0.40;
 
   final _WarmSpeakerWorker _worker = _WarmSpeakerWorker();
   final List<Float32List> _pendingEmbeddings = [];
@@ -241,7 +241,7 @@ class OwnerVoiceService {
   bool get hasEnoughSamples => _pendingEmbeddings.length >= requiredSamples;
 
   void setThreshold(double value) {
-    _threshold = value.clamp(0.25, 0.85);
+    _threshold = value.clamp(0.20, 0.85);
   }
 
   void cancelEnrollment() {
@@ -399,7 +399,7 @@ class OwnerVoiceService {
     var best = -1.0;
     for (final prof in matching) {
       if (prof.embedding.length != probe.length) continue;
-      final score = _cosine(Float32List.fromList(prof.embedding), probe);
+      final score = _cosine(_l2Normalize(Float32List.fromList(prof.embedding)), probe);
       if (score > best) best = score;
     }
     probe.fillRange(0, probe.length, 0);
@@ -422,7 +422,10 @@ class OwnerVoiceService {
     required Float32List audio16k,
     required double minVoicedSeconds,
   }) async {
-    final trimmed = energyTrim(audio16k);
+    final compacted = compactVoicedFrames(audio16k);
+    final trimmed = compacted.length >= (minVoicedSeconds * sampleRate).round()
+        ? compacted
+        : energyTrim(audio16k);
     final voicedSeconds = trimmed.length / sampleRate;
     if (voicedSeconds < minVoicedSeconds) {
       return (
@@ -454,6 +457,42 @@ class OwnerVoiceService {
     } catch (error) {
       return (null, voicedSeconds, 'Speaker model error: $error');
     }
+  }
+
+  /// Keeps only active voiced frames using an adaptive noise floor so silent
+  /// gaps between words never dilute the WeSpeaker CAM++ speaker embedding.
+  static Float32List compactVoicedFrames(
+    Float32List arr, {
+    int frame = 320,
+    double minRmsFloor = 0.008,
+  }) {
+    if (arr.isEmpty) return arr;
+    final nFrames = arr.length ~/ frame;
+    if (nFrames == 0) return arr;
+    final rmsValues = List<double>.filled(nFrames, 0.0);
+    for (var f = 0; f < nFrames; f++) {
+      var sumSq = 0.0;
+      final base = f * frame;
+      for (var i = 0; i < frame; i++) {
+        final v = arr[base + i];
+        sumSq += v * v;
+      }
+      rmsValues[f] = math.sqrt(sumSq / frame);
+    }
+    final sorted = List<double>.from(rmsValues)..sort();
+    final noiseP20 = sorted[(sorted.length * 0.20).floor().clamp(0, sorted.length - 1)];
+    final threshold = math.max(minRmsFloor, noiseP20 * 2.0).clamp(minRmsFloor, 0.035);
+    final kept = <int>[];
+    for (var f = 0; f < nFrames; f++) {
+      if (rmsValues[f] >= threshold) kept.add(f);
+    }
+    if (kept.isEmpty) return Float32List(0);
+    final out = Float32List(kept.length * frame);
+    for (var i = 0; i < kept.length; i++) {
+      final srcStart = kept[i] * frame;
+      out.setRange(i * frame, (i + 1) * frame, arr, srcStart);
+    }
+    return out;
   }
 
   /// Exact Dart port of j2.0 `_energy_trim(frame=320, rms_floor=0.01)`.
