@@ -126,8 +126,8 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
       (
         'Display over other apps (Home-screen wake)',
         _canDrawOverlays
-            ? 'Allowed — Hey NORYX can pop up over the Home screen & other apps'
-            : 'Blocked — tap Allow so Hey NORYX pops up from the Android Home Screen',
+            ? 'Allowed — Hey Jarvis can pop up over the Home screen & other apps'
+            : 'Blocked — tap Allow so Hey Jarvis pops up from the Android Home Screen',
         _canDrawOverlays,
         () => _bridge.openOverlaySettings(),
       ),
@@ -135,14 +135,14 @@ class _PermissionsScreenState extends State<PermissionsScreen> with WidgetsBindi
         'Background activity (unrestricted battery)',
         _ignoringBattery
             ? 'Allowed — ColorOS will not freeze NORYX while armed'
-            : 'Restricted — tap Allow so Hey NORYX stays alive in the background',
+            : 'Restricted — tap Allow so Hey Jarvis stays alive in the background',
         _ignoringBattery,
         () => _bridge.openBatterySettings(),
       ),
       (
         'Full-screen lock-screen alerts',
         _canFullScreen
-            ? 'Allowed — wake screen pops on Hey NORYX'
+            ? 'Allowed — wake screen pops on Hey Jarvis'
             : 'Blocked — tap Allow for lock-screen wake overlay',
         _canFullScreen,
         () => _bridge.openFullScreenIntentSettings(),
