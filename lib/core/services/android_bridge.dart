@@ -62,6 +62,18 @@ class AndroidBridge {
       _channel.invokeMethod<void>('triggerWakeOverlay', {'label': label});
   Future<void> dismissWakeOverlay() => _channel.invokeMethod<void>('dismissWakeOverlay');
 
+  /// Cancels only the high-priority wake notification (6401) without hiding an
+  /// active background overlay pill that is displaying the spoken reply.
+  Future<void> cancelWakeNotification() async {
+    try {
+      await _channel.invokeMethod<void>('cancelWakeNotification');
+    } on PlatformException {
+      // Best-effort cleanup.
+    } on MissingPluginException {
+      // Ignored in unit tests.
+    }
+  }
+
   /// Updates the lightweight native overlay pill without stealing focus or
   /// launching `MainActivity`. Never throws in tests/headless contexts.
   Future<void> updateOverlayState({
