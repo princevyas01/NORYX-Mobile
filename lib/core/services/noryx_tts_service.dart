@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,8 @@ import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 import '../models/noryx_state.dart';
 import 'android_bridge.dart';
 import 'local_runtime_preferences.dart';
+
+enum NoryxChimeKind { wake, done, error }
 
 class TtsSpeakResult {
   const TtsSpeakResult({
@@ -301,6 +304,7 @@ class NoryxTtsService {
   final AndroidBridge _bridge = AndroidBridge();
   final _WarmTtsWorker _worker = _WarmTtsWorker();
   final ValueNotifier<bool> voiceRepliesEnabled = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> chimeOnlyReplies = ValueNotifier<bool>(true);
   final ValueNotifier<bool> useOfflineDeviceFallback = ValueNotifier<bool>(true);
   final ValueNotifier<bool> fastDeviceTts = ValueNotifier<bool>(false);
   final ValueNotifier<int> kokoroSpeakerId = ValueNotifier<int>(defaultKokoroSpeakerId);
@@ -329,6 +333,74 @@ class NoryxTtsService {
       fastDeviceTts.value = await LocalRuntimePreferences.instance.readFastDeviceTts();
     } catch (_) {
       fastDeviceTts.value = false;
+    }
+    try {
+      chimeOnlyReplies.value = await LocalRuntimePreferences.instance.readChimeOnlyReplies();
+    } catch (_) {
+      chimeOnlyReplies.value = true;
+    }
+  }
+
+  Future<void> setChimeOnlyReplies(bool enabled) async {
+    chimeOnlyReplies.value = enabled;
+    _voicePrefLoaded = true;
+    await LocalRuntimePreferences.instance.saveChimeOnlyReplies(enabled);
+  }
+
+  /// Builds a crisp, pop-free 16 kHz PCM16 notification chime for instant cues.
+  @visibleForTesting
+  static Uint8List buildChimePcm16(
+    NoryxChimeKind kind, {
+    int sampleRate = 16000,
+  }) {
+    final notes = switch (kind) {
+      NoryxChimeKind.wake => const [(587.33, 50, 0.28), (880.0, 65, 0.30)],
+      NoryxChimeKind.done => const [(880.0, 55, 0.30), (1318.51, 85, 0.32)],
+      NoryxChimeKind.error => const [(392.0, 75, 0.26), (311.13, 95, 0.26)],
+    };
+    const gapMs = 20;
+    final totalSamples = notes.fold<int>(
+          0,
+          (sum, n) => sum + ((sampleRate * n.$2) ~/ 1000),
+        ) +
+        ((sampleRate * gapMs) ~/ 1000) * (notes.length - 1);
+    final pcm = Uint8List(totalSamples * 2);
+    final bd = ByteData.sublistView(pcm);
+    var cursor = 0;
+    for (var idx = 0; idx < notes.length; idx++) {
+      final (freq, durMs, amp) = notes[idx];
+      final count = (sampleRate * durMs) ~/ 1000;
+      final fade = math.max(1, (sampleRate * 8) ~/ 1000);
+      for (var i = 0; i < count && cursor < totalSamples; i++, cursor++) {
+        var env = 1.0;
+        if (i < fade) {
+          env = i / fade;
+        } else if (i >= count - fade) {
+          env = (count - 1 - i) / fade;
+        }
+        final sample = math.sin(2.0 * math.pi * freq * i / sampleRate) * amp * env;
+        bd.setInt16(cursor * 2, (sample.clamp(-1.0, 1.0) * 32767.0).round(), Endian.little);
+      }
+      if (idx < notes.length - 1) {
+        cursor += (sampleRate * gapMs) ~/ 1000;
+      }
+    }
+    return pcm;
+  }
+
+  Future<void> playChime(NoryxChimeKind kind) async {
+    if (!voiceRepliesEnabled.value) return;
+    final pcm = buildChimePcm16(kind);
+    isSpeaking.value = true;
+    activeEngineLabel.value = 'Instant Chime';
+    try {
+      await _bridge
+          .playPcm16(pcm16: pcm, sampleRate: 16000)
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // Best-effort feedback cue; never block or fail command execution.
+    } finally {
+      isSpeaking.value = false;
     }
   }
 
