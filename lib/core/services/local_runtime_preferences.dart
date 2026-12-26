@@ -91,7 +91,7 @@ class LocalRuntimePreferences {
   static const _selectedModelKey = 'local_runtime_selected_model_path';
   static const _kokoroSpeakerIdKey = 'local_runtime_kokoro_speaker_id';
   static const _handsFreeQuickCallKey = 'local_runtime_hands_free_quick_call';
-  static const _fastDeviceTtsKey = 'local_runtime_fast_device_tts';
+  static const _fastDeviceTtsKey = 'local_runtime_fast_device_tts_v2';
   static const Set<int> validKokoroSpeakerIds = {2, 3, 9, 16, 26};
   static const int defaultKokoroSpeakerId = 3; // af_heart
 
@@ -282,14 +282,15 @@ class LocalRuntimePreferences {
     _cachedHandsFreeQuickCall = enabled;
   }
 
-  /// Whether NORYX prefers strictly offline Android TextToSpeech (~0.2s reply)
-  /// ahead of slower CPU-bound Kokoro v1.0 synthesis. Defaults to true.
+  /// Whether NORYX prefers Android's strictly offline TextToSpeech (faster, less
+  /// natural fallback) instead of bundled Kokoro v1.0 INT8 natural neural voice.
+  /// Defaults to false so Kokoro v1.0 `af_heart` is the primary voice.
   Future<bool> readFastDeviceTts({bool forceRefresh = false}) async {
     if (!forceRefresh && _cachedFastDeviceTts != null) {
       return _cachedFastDeviceTts!;
     }
     final raw = (await _safeRead(_fastDeviceTtsKey))?.trim().toLowerCase();
-    final enabled = raw == null || raw.isEmpty ? true : raw == 'true';
+    final enabled = raw == 'true';
     _cachedFastDeviceTts = enabled;
     return enabled;
   }
