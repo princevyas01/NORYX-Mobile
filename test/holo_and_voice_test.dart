@@ -166,11 +166,11 @@ void main() {
       expect(await prefs.readKokoroSpeakerId(forceRefresh: true), equals(3));
     });
 
-    test('bundled KWS keywords.txt ships all 23 cold/blocked-nose robust Hey NORYX variants', () {
+    test('bundled KWS keywords.txt ships all 33 cold/blocked-nose and Indian-English Hey NORYX variants', () {
       final file = File('android/app/src/main/assets/bundled_models/models/kws/active/keywords.txt');
       if (!file.existsSync()) return;
       final lines = file.readAsLinesSync().where((l) => l.trim().isNotEmpty).toList();
-      expect(lines.length, equals(23));
+      expect(lines.length, equals(33));
       expect(lines.every((l) => l.endsWith('@HEY_NORYX')), isTrue);
     });
   });
