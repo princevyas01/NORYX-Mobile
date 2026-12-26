@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
@@ -38,6 +39,8 @@ class VoiceCaptureService : Service() {
         private const val NOTIFICATION_ID = 6301
         private const val SAMPLE_RATE = 16_000
         private const val SAMPLES_PER_FRAME = 1_600 // 100 ms
+        private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 8L * 60L * 1000L
 
         // Process-wide reservation survives Android Service instance teardown.
         // A reader blocked in an OEM AudioRecord driver must prevent a newly
@@ -265,7 +268,20 @@ class VoiceCaptureService : Service() {
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var captureThread: Thread? = null
     private val recorderLock = Any()
+    private val wakeLockLock = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (!running) return
+            synchronized(wakeLockLock) {
+                val wl = wakeLock ?: return
+                if (!running) return
+                runCatching { wl.acquire(WAKE_LOCK_TIMEOUT_MS) }
+            }
+            mainHandler.postDelayed(this, WAKE_LOCK_RENEW_INTERVAL_MS)
+        }
+    }
     private var recorderReleased = false
     private var recorderFinalizing = false
     @Volatile private var recorderStopCompletion: CountDownLatch? = null
@@ -394,6 +410,7 @@ class VoiceCaptureService : Service() {
             }
             if (reservationStillOwnsLiveReader) return@post
             if (current != null) captureThread = null
+            releaseCaptureWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -489,11 +506,13 @@ class VoiceCaptureService : Service() {
         }
 
         emitCaptureEvent(mapOf("type" to "status", "status" to "starting", "sampleRate" to SAMPLE_RATE))
+        acquireCaptureWakeLock()
         try {
             worker.start()
             markProcessReaderStarted(worker)
         } catch (error: Exception) {
             running = false
+            releaseCaptureWakeLock()
             if (captureThread === worker) captureThread = null
             emitCaptureEvent(mapOf("type" to "error", "code" to "AUDIO_THREAD_START_FAILED", "message" to (error.message ?: "Unknown error")))
             releaseProcessReader(this)
@@ -696,6 +715,9 @@ class VoiceCaptureService : Service() {
                             updateStoppingNotification()
                         }
                     } finally {
+                        // Release partial wake lock as soon as the capture worker
+                        // exits so the device can sleep normally when disarmed.
+                        releaseCaptureWakeLock()
                         // Even a failure while updating notification state must
                         // not prevent the off-main reader-exit watcher dispatch.
                         scheduleReaderExitAcknowledgement(workerThread)
@@ -855,8 +877,35 @@ class VoiceCaptureService : Service() {
         captureId?.let { emitStoppedIdOnce(it) }
     }
 
+    private fun acquireCaptureWakeLock() {
+        synchronized(wakeLockLock) {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = wakeLock ?: powerManager
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "noryx:VoiceCaptureLock")
+                .apply { setReferenceCounted(false) }
+                .also { wakeLock = it }
+            runCatching { wl.acquire(WAKE_LOCK_TIMEOUT_MS) }
+            mainHandler.removeCallbacks(wakeLockRenewRunnable)
+            mainHandler.postDelayed(wakeLockRenewRunnable, WAKE_LOCK_RENEW_INTERVAL_MS)
+        }
+    }
+
+    private fun releaseCaptureWakeLock() {
+        synchronized(wakeLockLock) {
+            mainHandler.removeCallbacks(wakeLockRenewRunnable)
+            val wl = wakeLock
+            wakeLock = null
+            if (wl != null && wl.isHeld) {
+                runCatching { wl.release() }
+            }
+        }
+    }
+
     override fun onDestroy() {
         stopCapture()
+        if (captureThread?.isAlive != true) {
+            releaseCaptureWakeLock()
+        }
         // Startup failures have no reader to perform final cleanup; stopCapture
         // acknowledges them. A live reader emits its own ack only after exit.
         super.onDestroy()
@@ -903,6 +952,7 @@ class VoiceCaptureService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(android.R.drawable.ic_media_pause, "Stop", stopPending)
             .build()
