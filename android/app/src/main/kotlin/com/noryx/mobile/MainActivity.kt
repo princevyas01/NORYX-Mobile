@@ -628,6 +628,15 @@ class MainActivity : FlutterFragmentActivity() {
         result.success(null)
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (intent?.action == actionWakeOverlay) {
+            val label = intent.getStringExtra("wake_label") ?: "Hey NORYX"
+            applyLockScreenWakeFlags(true)
+            emitWakeOverlay(label)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         activityResumed = true
