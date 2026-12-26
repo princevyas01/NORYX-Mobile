@@ -256,4 +256,29 @@ void main() {
     expect(ActionRouter.normalizeSpokenCommand('Okay Jarvis play music'), equals('play music'));
     expect(ActionRouter.normalizeSpokenCommand('Hey Noryx, open YouTube.'), equals('open YouTube'));
   });
+
+  test('detects verbal self-shutdown phrases without matching normal commands', () {
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('close yourself'), isTrue);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('close jarvis'), isTrue);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('stop listening'), isTrue);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('close the application'), isTrue);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('turn off microphone'), isTrue);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('open WhatsApp'), isFalse);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('check battery'), isFalse);
+    expect(NoryxVoiceAssistantService.isSelfShutdownCommand('close WhatsApp'), isFalse);
+  });
+
+  test('builds crisp even PCM16 chimes and defaults chimeOnlyReplies to true', () async {
+    for (final kind in NoryxChimeKind.values) {
+      final bytes = NoryxTtsService.buildChimePcm16(kind);
+      expect(bytes.length, greaterThan(2000));
+      expect(bytes.length.isEven, isTrue);
+      expect(bytes.length, lessThan(16000 * 2)); // < 1 s
+    }
+    final store = _FakeStorage();
+    final prefs = LocalRuntimePreferences.forTesting(store);
+    expect(await prefs.readChimeOnlyReplies(forceRefresh: true), isTrue);
+    await prefs.saveChimeOnlyReplies(false);
+    expect(await prefs.readChimeOnlyReplies(forceRefresh: true), isFalse);
+  });
 }
