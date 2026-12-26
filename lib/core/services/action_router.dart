@@ -294,14 +294,20 @@ class ActionRouter {
   Future<ActionResult> execute(
     String raw, {
     required ActionPrincipal principal,
+    bool allowInstantSavedDirectCall = false,
   }) =>
       GeminiService.runWithPrivacyLock(
-        () => _executeLocked(raw, principal: principal),
+        () => _executeLocked(
+          raw,
+          principal: principal,
+          allowInstantSavedDirectCall: allowInstantSavedDirectCall,
+        ),
       );
 
   Future<ActionResult> _executeLocked(
     String raw, {
     required ActionPrincipal principal,
+    bool allowInstantSavedDirectCall = false,
   }) async {
     final command = normalizeSpokenCommand(raw);
     if (command.isEmpty) {
@@ -709,6 +715,35 @@ class ActionRouter {
         }
         final target = confirmation.contacts.first;
         final canDirect = directCallEligible && await _directCallPermissionChecker();
+        if (allowInstantSavedDirectCall &&
+            principal == ActionPrincipal.interactiveUi &&
+            fromSavedContacts &&
+            confirmation.contacts.length == 1 &&
+            canDirect) {
+          final authorized = _security.authorizeConfirmedCall(
+            principal: principal,
+            request: confirmation,
+            selected: target,
+            userConfirmed: true,
+          );
+          await _auditWriter('call_confirmation_accepted', {
+            'principal': principal.name,
+            'capability': ActionCapability.requestPhoneDialer.name,
+            'directCall': true,
+            'handsFreeSavedContact': true,
+          });
+          await _handoff(
+            principal,
+            ActionCapability.requestPhoneDialer,
+            () => _bridge.placeDirectCall(authorized.number),
+          );
+          return ActionResult(
+            message: 'Calling ${authorized.name}.',
+            requiresCallConfirmation: false,
+            fromSavedContacts: true,
+            directCallEligible: true,
+          );
+        }
         final promptMessage = confirmation.contacts.length == 1
             ? (canDirect
                 ? 'Call ${target.name}? Say yes or no.'
