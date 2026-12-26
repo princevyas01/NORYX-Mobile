@@ -447,6 +447,11 @@ class NoryxVoiceAssistantService {
   bool appInBackground = false;
   bool homeTabSelected = true;
   bool get isHomeInlineActive => !appInBackground && homeTabSelected;
+  bool get isBusyWithTurn =>
+      _capturingCommand ||
+      _processingTurn ||
+      _awaitingCallReply ||
+      _tts.isSpeaking.value;
   final ValueNotifier<double> audioEnergy = ValueNotifier<double>(0.0);
   final ValueNotifier<String> statusText =
       ValueNotifier<String>('Stopped · microphone off');
@@ -470,6 +475,9 @@ class NoryxVoiceAssistantService {
   Future<void>? _activeStopFuture;
   Completer<void>? _armCapturingCompleter;
   Completer<void>? _armFirstFrameCompleter;
+  Completer<void>? _stopAckCompleter;
+  String? _stopAckCaptureId;
+  double _ambientRmsEma = 0.0;
   final List<DateTime> _overflowTimestamps = [];
   bool _turnStartedInBg = false;
   int _turnGeneration = 0;
@@ -494,7 +502,7 @@ class NoryxVoiceAssistantService {
   double _lastRms = 0.0;
   Timer? _diagTimer;
   final List<double> _preRollBuffer = [];
-  static const int _preRollMaxSamples = 6400; // ~400 ms at 16 kHz
+  static const int _preRollMaxSamples = 4800; // ~300 ms at 16 kHz for one-breath "Hey Jarvis, ..."
 
   static const int _sampleRate = 16000;
   static const int _maxCmdSamples = _sampleRate * 8;
@@ -644,7 +652,7 @@ class NoryxVoiceAssistantService {
     try { await _tts.stop(); } catch (_) {}
     if (isArmed.value) {
       holoState.value = AssistantHoloState.listening;
-      statusText.value = 'Armed · say "Hey NORYX"';
+      statusText.value = 'Armed · say "Hey Jarvis"';
     } else {
       holoState.value = AssistantHoloState.idle;
       statusText.value = 'Stopped · microphone off';
@@ -687,7 +695,7 @@ class NoryxVoiceAssistantService {
   @visibleForTesting
   static Float32List trimCommandAudioForTest(Float32List audio) => _trimCommandAudio(audio);
 
-  /// Arms continuous user-visible foreground listening for "Hey NORYX".
+  /// Arms continuous user-visible foreground listening for "Hey Jarvis" / "Jarvis".
   /// Transitions `arming -> live` ONLY after receiving `status == 'capturing'`
   /// and at least 1 audio frame within 5 s, with a single clean retry.
   Future<void> armWakeAssistant() async {
@@ -727,7 +735,14 @@ class NoryxVoiceAssistantService {
           leaveStateDisarmed: attempt == 1,
         );
         if (attempt == 1) {
-          await Future<void>.delayed(const Duration(milliseconds: 350));
+          final ack = _stopAckCompleter;
+          if (ack != null && !ack.isCompleted) {
+            try {
+              await ack.future.timeout(const Duration(seconds: 3));
+            } catch (_) {}
+          } else {
+            await Future<void>.delayed(const Duration(milliseconds: 500));
+          }
         }
       }
     }
@@ -797,6 +812,7 @@ class NoryxVoiceAssistantService {
     _lastProcessedByKws = 0;
     _lastWakeHits = 0;
     _lastRms = 0.0;
+    _ambientRmsEma = 0.0;
     _overflowTimestamps.clear();
     final captureId = 'wake_${DateTime.now().microsecondsSinceEpoch}';
     _activeCaptureId = captureId;
@@ -806,7 +822,7 @@ class NoryxVoiceAssistantService {
     _armFirstFrameCompleter = frameCompleter;
 
     unawaited(_bridge.logVoiceDiag(
-      'arm start attempt=$attempt captureId=$captureId preset=${preset.name} lifecycle=${_readLifecycleState()}',
+      'arm start mode=jarvis_kws attempt=$attempt captureId=$captureId preset=${preset.name} lifecycle=${_readLifecycleState()}',
     ));
 
     _kwsSub = worker.detections.listen(
@@ -861,8 +877,9 @@ class NoryxVoiceAssistantService {
     isArmed.value = true;
     armState.value = VoiceArmState.live;
     holoState.value = AssistantHoloState.listening;
-    statusText.value = 'Armed · mic live · say "Hey NORYX"';
+    statusText.value = 'Armed · say "Hey Jarvis"';
     unawaited(_bridge.setArmedPref(true));
+    unawaited(_updateBgNotification('NORYX is armed', 'Say "Hey Jarvis" — works offline'));
     _diagTimer?.cancel();
     _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) => _emitDiagSummary());
     diagSnapshot.value = _buildDiagSnapshot();
@@ -1179,7 +1196,7 @@ class NoryxVoiceAssistantService {
       audioEnergy.value = 0.0;
       if (isArmed.value) {
         holoState.value = AssistantHoloState.listening;
-        statusText.value = 'Armed · say "Hey NORYX"';
+        statusText.value = 'Armed · say "Hey Jarvis"';
       } else {
         holoState.value = AssistantHoloState.idle;
         statusText.value = 'Stopped · microphone off';
@@ -1227,9 +1244,13 @@ class NoryxVoiceAssistantService {
           _armCapturingCompleter!.complete();
         }
         if (isArmed.value && !_processingTurn && !_capturingCommand) {
-          statusText.value = 'Armed · mic live · say "Hey NORYX"';
+          statusText.value = 'Armed · say "Hey Jarvis"';
         }
       } else if (st == 'stopped') {
+        if (_stopAckCaptureId == captureId &&
+            !(_stopAckCompleter?.isCompleted ?? true)) {
+          _stopAckCompleter!.complete();
+        }
         if (!(_armCapturingCompleter?.isCompleted ?? true)) {
           _armCapturingCompleter!.completeError(StateError('CAPTURE_STOPPED_EARLY'));
         }
@@ -1303,13 +1324,16 @@ class NoryxVoiceAssistantService {
 
     if (_tts.isSpeaking.value) {
       // Echo suppression: never feed our own TTS voice into KWS or command buffer.
+      _preRollBuffer.clear();
       return;
     }
 
     if (_capturingCommand) {
       _cmdBuffer.addAll(samples);
       final now = DateTime.now();
-      if (rms >= _speechRmsThreshold) {
+      final adaptiveThreshold =
+          math.max(_speechRmsThreshold, _ambientRmsEma * 2.2).clamp(_speechRmsThreshold, 0.065);
+      if (rms >= adaptiveThreshold) {
         _heardSpeechInCmd = true;
         _lastSpeechAt = now;
       }
@@ -1334,11 +1358,19 @@ class NoryxVoiceAssistantService {
       return;
     }
 
+    // Track rolling ambient noise floor while idle armed so noisy rooms
+    // (fans, TV, YouTube) don't lock command capture for the full 8 seconds.
+    if (rms > 0 && rms < 0.08) {
+      _ambientRmsEma = _ambientRmsEma == 0.0
+          ? rms
+          : (_ambientRmsEma * 0.92 + rms * 0.08);
+    }
+
     final suppress = _suppressKwsUntil;
     if (suppress != null && DateTime.now().isBefore(suppress)) return;
 
-    // Keep a ~400 ms pre-roll ring buffer so fast "Hey NORYX, call Mummy"
-    // utterances do not lose their opening syllable when wake fires.
+    // Keep a ~300 ms pre-roll ring buffer so fast "Hey Jarvis, open WhatsApp"
+    // utterances capture seamlessly in one breath with zero waiting.
     _preRollBuffer.addAll(samples);
     if (_preRollBuffer.length > _preRollMaxSamples) {
       _preRollBuffer.removeRange(0, _preRollBuffer.length - _preRollMaxSamples);
@@ -1356,7 +1388,7 @@ class NoryxVoiceAssistantService {
       _framesDroppedBusy++;
     }
     if (_armedFrameCount == 1 && isArmed.value && !_processingTurn) {
-      statusText.value = 'Armed · mic live · say "Hey NORYX"';
+      statusText.value = 'Armed · say "Hey Jarvis"';
     }
   }
 
@@ -1506,9 +1538,13 @@ class NoryxVoiceAssistantService {
             text: outcome.reply.isNotEmpty ? outcome.reply : 'Done',
             autoHideMs: 2500,
           ));
+          // Clear ONLY the stale wake notification (6401); do NOT call
+          // dismissWakeOverlay() or it immediately destroys the speaking pill!
+          unawaited(_bridge.cancelWakeNotification());
+        } else {
+          // Clear stale wake banner/state in foreground.
+          try { await _bridge.dismissWakeOverlay(); } catch (_) {}
         }
-        // Clear stale "Listening… say your command" wake banner once handled.
-        try { await _bridge.dismissWakeOverlay(); } catch (_) {}
       } else if (inBg && outcome.reply.isNotEmpty) {
         unawaited(_bridge.updateOverlayState(
           state: 'speaking',
@@ -1538,9 +1574,9 @@ class NoryxVoiceAssistantService {
           }
           if (isArmed.value && !_processingTurn) {
             holoState.value = AssistantHoloState.listening;
-            statusText.value = 'Armed · say "Hey NORYX"';
+            statusText.value = 'Armed · say "Hey Jarvis"';
             if (appInBackground) {
-              unawaited(_updateBgNotification('NORYX is armed', 'Listening offline for Hey NORYX'));
+              unawaited(_updateBgNotification('NORYX is armed', 'Say "Hey Jarvis" — works offline'));
             }
           }
         }
@@ -1614,7 +1650,7 @@ class NoryxVoiceAssistantService {
         await Future<void>.delayed(const Duration(milliseconds: 1200));
         if (isArmed.value && !_processingTurn) {
           holoState.value = AssistantHoloState.listening;
-          statusText.value = 'Armed · mic live · say "Hey NORYX"';
+          statusText.value = 'Armed · say "Hey Jarvis"';
         }
       }
     }
@@ -1664,7 +1700,7 @@ class NoryxVoiceAssistantService {
         _applyQuietWakeCooldown();
         lastReply.value = '';
         holoState.value = isArmed.value ? AssistantHoloState.listening : AssistantHoloState.idle;
-        statusText.value = isArmed.value ? 'Armed · say "Hey NORYX"' : 'Stopped · microphone off';
+        statusText.value = isArmed.value ? 'Armed · say "Hey Jarvis"' : 'Stopped · microphone off';
         return (transcript: '', reply: '', callPrompt: null);
       }
       holoState.value = AssistantHoloState.error;
@@ -1728,7 +1764,7 @@ class NoryxVoiceAssistantService {
           _applyQuietWakeCooldown();
           lastReply.value = '';
           holoState.value = isArmed.value ? AssistantHoloState.listening : AssistantHoloState.idle;
-          statusText.value = isArmed.value ? 'Armed · say "Hey NORYX"' : check.reason;
+          statusText.value = isArmed.value ? 'Armed · say "Hey Jarvis"' : check.reason;
           return (transcript: '', reply: '', callPrompt: null);
         }
         holoState.value = AssistantHoloState.error;
@@ -1778,7 +1814,7 @@ class NoryxVoiceAssistantService {
         _applyQuietWakeCooldown();
         lastReply.value = '';
         holoState.value = isArmed.value ? AssistantHoloState.listening : AssistantHoloState.idle;
-        statusText.value = isArmed.value ? 'Armed · say "Hey NORYX"' : 'Stopped · microphone off';
+        statusText.value = isArmed.value ? 'Armed · say "Hey Jarvis"' : 'Stopped · microphone off';
         return (transcript: '', reply: '', callPrompt: null);
       }
       holoState.value = AssistantHoloState.error;
@@ -2298,11 +2334,25 @@ class NoryxVoiceAssistantService {
     final captureId = _activeCaptureId;
     _activeCaptureId = null;
     if (captureId != null) {
+      final ack = Completer<void>();
+      _stopAckCaptureId = captureId;
+      _stopAckCompleter = ack;
       try {
         await _bridge
             .stopVoiceCapture(captureId: captureId)
             .timeout(const Duration(seconds: 3));
+        // Wait for the actual AudioRecord reader exit ack before cancelling
+        // _audioSub so retry #2 never races CAPTURE_STOP_IN_PROGRESS.
+        if (_audioSub != null && !ack.isCompleted) {
+          try {
+            await ack.future.timeout(const Duration(seconds: 2));
+          } catch (_) {}
+        }
       } catch (_) {}
+      if (identical(_stopAckCompleter, ack)) {
+        _stopAckCompleter = null;
+        _stopAckCaptureId = null;
+      }
       _lastTempCaptureStoppedAt = DateTime.now();
     }
     await _tts.stop();
