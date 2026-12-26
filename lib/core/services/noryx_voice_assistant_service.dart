@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -36,6 +37,48 @@ class PendingVoiceCall {
   final PendingCallConfirmation request;
   final ContactMatch selected;
   final bool directCallEligible;
+}
+
+/// Numeric-only Dart voice/KWS diagnostic counters (never holds audio or text).
+class VoiceDiagSnapshot {
+  const VoiceDiagSnapshot({
+    required this.framesReceived,
+    required this.framesFedToKws,
+    required this.framesDroppedBusy,
+    required this.framesProcessedByKws,
+    required this.wakeHits,
+    required this.pendingFrames,
+    required this.lifecycleState,
+    required this.armed,
+    required this.capturingCmd,
+    required this.processingTurn,
+    required this.lastRms,
+  });
+
+  const VoiceDiagSnapshot.empty()
+      : framesReceived = 0,
+        framesFedToKws = 0,
+        framesDroppedBusy = 0,
+        framesProcessedByKws = 0,
+        wakeHits = 0,
+        pendingFrames = 0,
+        lifecycleState = 'unknown',
+        armed = false,
+        capturingCmd = false,
+        processingTurn = false,
+        lastRms = 0.0;
+
+  final int framesReceived;
+  final int framesFedToKws;
+  final int framesDroppedBusy;
+  final int framesProcessedByKws;
+  final int wakeHits;
+  final int pendingFrames;
+  final String lifecycleState;
+  final bool armed;
+  final bool capturingCmd;
+  final bool processingTurn;
+  final double lastRms;
 }
 
 /// Descriptor for any supported offline ASR pack in `sherpa-onnx 2.0.4`.
@@ -401,6 +444,8 @@ class NoryxVoiceAssistantService {
   final ValueNotifier<String> lastReply = ValueNotifier<String>('');
   final ValueNotifier<String> lastPerfSummary = ValueNotifier<String>('');
   final ValueNotifier<PendingVoiceCall?> pendingCall = ValueNotifier<PendingVoiceCall?>(null);
+  final ValueNotifier<VoiceDiagSnapshot> diagSnapshot =
+      ValueNotifier<VoiceDiagSnapshot>(const VoiceDiagSnapshot.empty());
 
   /// When true, unverified speakers are rejected whenever an owner profile is enrolled.
   bool requireOwnerVoice = true;
@@ -423,6 +468,13 @@ class NoryxVoiceAssistantService {
   bool _heardSpeechInCmd = false;
   bool _processingTurn = false;
   int _armedFrameCount = 0;
+  int _framesReceived = 0;
+  int _framesFedToKws = 0;
+  int _framesDroppedBusy = 0;
+  int _lastProcessedByKws = 0;
+  int _lastWakeHits = 0;
+  double _lastRms = 0.0;
+  Timer? _diagTimer;
   final List<double> _preRollBuffer = [];
   static const int _preRollMaxSamples = 6400; // ~400 ms at 16 kHz
 
@@ -485,12 +537,22 @@ class NoryxVoiceAssistantService {
     }
 
     _armedFrameCount = 0;
+    _framesReceived = 0;
+    _framesFedToKws = 0;
+    _framesDroppedBusy = 0;
+    _lastProcessedByKws = 0;
+    _lastWakeHits = 0;
+    _lastRms = 0.0;
     final captureId = 'wake_${DateTime.now().microsecondsSinceEpoch}';
     _activeCaptureId = captureId;
+    unawaited(_bridge.logVoiceDiag(
+      'arm start captureId=$captureId lifecycle=${_readLifecycleState()}',
+    ));
 
     _kwsSub = worker.detections.listen(
       (kw) => unawaited(_onWakeDetected(kw)),
       onError: (Object err) {
+        unawaited(_bridge.logVoiceDiag('kws error type=${err.runtimeType}'));
         statusText.value = 'Wake engine error: $err';
         unawaited(stop());
       },
@@ -499,6 +561,7 @@ class NoryxVoiceAssistantService {
     _audioSub = _bridge.voiceCaptureEvents.listen(
       (event) => _onAudioEvent(event, worker, captureId),
       onError: (Object err) {
+        unawaited(_bridge.logVoiceDiag('mic stream error type=${err.runtimeType}'));
         statusText.value = 'Microphone stream error: $err';
         unawaited(stop());
       },
@@ -513,6 +576,56 @@ class NoryxVoiceAssistantService {
     isArmed.value = true;
     holoState.value = AssistantHoloState.listening;
     statusText.value = 'Arming microphone… say "Hey NORYX"';
+    _diagTimer?.cancel();
+    _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) => _emitDiagSummary());
+    diagSnapshot.value = _buildDiagSnapshot();
+  }
+
+  String _readLifecycleState() {
+    try {
+      return WidgetsBinding.instance.lifecycleState?.name ?? 'null';
+    } catch (_) {
+      return 'unbound';
+    }
+  }
+
+  VoiceDiagSnapshot _buildDiagSnapshot() {
+    final worker = _kwsWorker;
+    if (worker != null) {
+      _lastProcessedByKws = worker.framesProcessedByKws;
+      _lastWakeHits = worker.wakeHits;
+    }
+    return VoiceDiagSnapshot(
+      framesReceived: _framesReceived,
+      framesFedToKws: _framesFedToKws,
+      framesDroppedBusy: _framesDroppedBusy,
+      framesProcessedByKws: _lastProcessedByKws,
+      wakeHits: _lastWakeHits,
+      pendingFrames: worker?.pendingFrames ?? 0,
+      lifecycleState: _readLifecycleState(),
+      armed: isArmed.value,
+      capturingCmd: _capturingCommand,
+      processingTurn: _processingTurn,
+      lastRms: _lastRms,
+    );
+  }
+
+  void _emitDiagSummary() {
+    final s = _buildDiagSnapshot();
+    diagSnapshot.value = s;
+    unawaited(_bridge.logVoiceDiag(
+      'framesReceived=${s.framesReceived} '
+      'framesFedToKws=${s.framesFedToKws} '
+      'framesDroppedBusy=${s.framesDroppedBusy} '
+      'framesProcessedByKws=${s.framesProcessedByKws} '
+      'wakeHits=${s.wakeHits} '
+      'pending=${s.pendingFrames} '
+      'lifecycle=${s.lifecycleState} '
+      'armed=${s.armed} '
+      'capturingCmd=${s.capturingCmd} '
+      'processingTurn=${s.processingTurn} '
+      'lastRms=${s.lastRms.toStringAsFixed(4)}',
+    ));
   }
 
   /// Records a single voice sample in-memory (works both when armed AND when
@@ -600,10 +713,12 @@ class NoryxVoiceAssistantService {
               final st = event['status'];
               if (st == 'capturing' && (evId == null || evId == currentId)) {
                 sawCaptureActive = true;
+                unawaited(_bridge.logVoiceDiag('status=capturing captureId=$currentId ptt=true'));
                 if (stopOnSilence) {
                   statusText.value = 'Listening… speak your command';
                 }
               } else if (st == 'stopped' && !sawCaptureActive && !retryStopped.isCompleted) {
+                unawaited(_bridge.logVoiceDiag('status=stopped captureId=$currentId ptt=true preCapture=true'));
                 retryStopped.complete();
               }
               return;
@@ -611,6 +726,7 @@ class NoryxVoiceAssistantService {
             if (type == 'error') {
               final code = '${event['code'] ?? 'AUDIO_ERROR'}';
               final msg = '${event['message'] ?? code}';
+              unawaited(_bridge.logVoiceDiag('error code=$code captureId=$currentId ptt=true'));
               if ((code == 'CAPTURE_STOP_IN_PROGRESS' ||
                       code == 'PREVIOUS_CAPTURE_STOP_UNCONFIRMED') &&
                   !sawCaptureActive &&
@@ -803,8 +919,10 @@ class NoryxVoiceAssistantService {
     if (type == 'status') {
       final st = event['status'];
       if (st == 'capturing' && isArmed.value && !_processingTurn && !_capturingCommand) {
+        unawaited(_bridge.logVoiceDiag('status=capturing captureId=$captureId armed=true'));
         statusText.value = 'Armed · mic live · say "Hey NORYX"';
       } else if (st == 'stopped' && isArmed.value) {
+        unawaited(_bridge.logVoiceDiag('status=stopped unexpected=true captureId=$captureId'));
         unawaited(stop());
       }
       return;
@@ -812,6 +930,7 @@ class NoryxVoiceAssistantService {
     if (type == 'error') {
       final code = '${event['code'] ?? 'AUDIO_ERROR'}';
       final msg = '${event['message'] ?? code}';
+      unawaited(_bridge.logVoiceDiag('error code=$code captureId=$captureId armed=${isArmed.value}'));
       statusText.value = 'Microphone error: $msg ($code)';
       holoState.value = AssistantHoloState.error;
       unawaited(stop());
@@ -821,6 +940,7 @@ class NoryxVoiceAssistantService {
     final frame = VoiceAudioFrame.fromEvent(event);
     final samples = decodePcm16Le(frame.pcm16);
     _armedFrameCount++;
+    _framesReceived++;
 
     if (_capturingEnrollmentSample) {
       final cb = _activeSampleCallback;
@@ -881,9 +1001,13 @@ class NoryxVoiceAssistantService {
     if (!_processingTurn && worker.isRunning && worker.pendingFrames < 10) {
       try {
         worker.addPcm(samples);
+        _framesFedToKws++;
       } catch (e) {
+        _framesDroppedBusy++;
         statusText.value = 'Wake engine backpressure: $e';
       }
+    } else {
+      _framesDroppedBusy++;
     }
     if (_armedFrameCount == 1 && isArmed.value && !_processingTurn) {
       statusText.value = 'Armed · mic live · say "Hey NORYX"';
@@ -897,13 +1021,23 @@ class NoryxVoiceAssistantService {
       sumSq += samples[i] * samples[i];
     }
     final rms = math.sqrt(sumSq / samples.length);
+    _lastRms = rms;
     audioEnergy.value = (rms * 8.0).clamp(0.0, 1.0);
     return rms;
   }
 
   Future<void> _onWakeDetected(String keyword) async {
-    if (_processingTurn || _capturingCommand || _tts.isSpeaking.value) return;
+    final safeKw = keyword.replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '_');
+    if (_processingTurn || _capturingCommand || _tts.isSpeaking.value) {
+      unawaited(_bridge.logVoiceDiag(
+        'wake ignored kw=$safeKw processing=$_processingTurn capturing=$_capturingCommand speaking=${_tts.isSpeaking.value}',
+      ));
+      return;
+    }
     _processingTurn = true;
+    unawaited(_bridge.logVoiceDiag(
+      'wake hit kw=$safeKw lifecycle=${_readLifecycleState()} inline=$isHomeInlineActive bg=$appInBackground homeTab=$homeTabSelected',
+    ));
     lastTranscript.value = '';
     lastReply.value = '';
     lastPerfSummary.value = '';
@@ -915,7 +1049,12 @@ class NoryxVoiceAssistantService {
     // overlay when backgrounded, locked, or on another tab. Never pre-set
     // overlayOpen=true here or NoryxApp skips pushing WakeOverlayScreen!
     if (!isHomeInlineActive) {
+      unawaited(_bridge.logVoiceDiag(
+        'triggerWakeOverlay call bg=$appInBackground homeTab=$homeTabSelected',
+      ));
       unawaited(_bridge.triggerWakeOverlay(label: 'Listening… say your command').catchError((_) {}));
+    } else {
+      unawaited(_bridge.logVoiceDiag('triggerWakeOverlay skipped inline=true'));
     }
 
     _cmdBuffer
@@ -927,6 +1066,7 @@ class NoryxVoiceAssistantService {
     _lastSpeechAt = DateTime.now();
     _capturingCommand = true;
     holoState.value = AssistantHoloState.capturingCommand;
+    diagSnapshot.value = _buildDiagSnapshot();
   }
 
   Future<void> _speakGuarded(String text) async {
@@ -1566,11 +1706,19 @@ class NoryxVoiceAssistantService {
   }
 
   Future<void> dismissOverlay() async {
+    unawaited(_bridge.logVoiceDiag('dismissOverlay'));
     overlayOpen.value = false;
     try { await _bridge.dismissWakeOverlay(); } catch (_) {}
   }
 
   Future<void> stop() async {
+    _diagTimer?.cancel();
+    _diagTimer = null;
+    final currentWorker = _kwsWorker;
+    if (currentWorker != null) {
+      _lastProcessedByKws = currentWorker.framesProcessedByKws;
+      _lastWakeHits = currentWorker.wakeHits;
+    }
     isArmed.value = false;
     _capturingCommand = false;
     _capturingEnrollmentSample = false;
@@ -1584,6 +1732,7 @@ class NoryxVoiceAssistantService {
     audioEnergy.value = 0.0;
     holoState.value = AssistantHoloState.idle;
     statusText.value = 'Stopped · microphone off';
+    diagSnapshot.value = _buildDiagSnapshot();
 
     final captureId = _activeCaptureId;
     _activeCaptureId = null;
