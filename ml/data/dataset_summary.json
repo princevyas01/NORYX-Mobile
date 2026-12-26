@@ -1,0 +1,67 @@
+{
+  "language_mode": "english_only",
+  "seed": 42,
+  "intent_count": 27,
+  "splits": {
+    "train": 3206,
+    "val": 164,
+    "test_ood": 423,
+    "dpo_train_pairs": 1344
+  },
+  "leakage_check": {
+    "train_val": 0,
+    "train_test_ood": 0,
+    "val_test_ood": 0
+  },
+  "train_categories": {
+    "whisper_noisy": 1587,
+    "standard": 1415,
+    "hard_negative": 97,
+    "safety": 107
+  },
+  "train_intent_counts": {
+    "open_app": 314,
+    "play_music": 217,
+    "call_contact": 228,
+    "draft_message": 159,
+    "create_note": 122,
+    "search_notes": 103,
+    "delete_note": 97,
+    "set_reminder": 101,
+    "list_reminders": 108,
+    "search_documents": 111,
+    "memory_manage": 71,
+    "email_action": 108,
+    "gemini_explicit": 60,
+    "owner_voice": 82,
+    "flashlight": 98,
+    "device_control": 127,
+    "open_settings": 141,
+    "device_battery": 89,
+    "device_ram": 88,
+    "device_storage": 82,
+    "morning_briefing": 107,
+    "sleep_mode": 74,
+    "get_time": 84,
+    "get_date": 88,
+    "read_screen": 69,
+    "chat_local": 171,
+    "refuse_unsafe": 107
+  },
+  "dpo_reasons": {
+    "safety_refusal": 107,
+    "fix_confusion_list_reminders": 55,
+    "music_uses_spinwave": 80,
+    "natural_spoken_no_robotic_no_debug": 420,
+    "settings_not_open_app": 65,
+    "confirm_required_call_contact": 80,
+    "fix_confusion_device_ram": 55,
+    "confirm_required_delete_note": 80,
+    "fix_confusion_morning_briefing": 55,
+    "fix_confusion_email_action": 55,
+    "hard_negative_no_misfire": 97,
+    "confirm_required_gemini_explicit": 60,
+    "fix_confusion_device_control": 55,
+    "confirm_required_draft_message": 80
+  }
+}
