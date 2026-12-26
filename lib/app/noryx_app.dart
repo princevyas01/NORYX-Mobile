@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/navigation/noryx_route_observer.dart';
-import '../core/services/android_bridge.dart';
 import '../core/services/local_llm_service.dart';
 import '../core/services/model_store.dart';
 import '../core/services/noryx_voice_assistant_service.dart';
@@ -29,31 +28,28 @@ class NoryxApp extends StatefulWidget {
 class _NoryxAppState extends State<NoryxApp> {
   bool _initializing = true;
   String? _startupError;
-  StreamSubscription<Object?>? _wakeOverlaySub;
 
   @override
   void initState() {
     super.initState();
     _initialize();
-    _wakeOverlaySub = AndroidBridge().wakeOverlayEvents.listen((event) {
-      if (event is Map && event['type'] == 'wake_overlay') {
+    // Single wake_events subscription lives inside NoryxVoiceAssistantService
+    // so overlay_cancel & VoiceInteractionService triggers keep working even
+    // when the Activity is detached or rebuilt.
+    NoryxVoiceAssistantService.instance.ensureWakeEventListener(
+      onOpenWakeOverlay: () {
         final voice = NoryxVoiceAssistantService.instance;
-        final inFg = event['inForeground'] == true;
-        // Keep Home-screen wake inline without jumping to full screen;
-        // open WakeOverlayScreen for background, lock-screen, or other tabs.
-        if (inFg && voice.homeTabSelected) return;
         final nav = noryxNavigatorKey.currentState;
         if (nav != null && !voice.overlayOpen.value) {
           voice.overlayOpen.value = true;
           nav.push(MaterialPageRoute(builder: (_) => const WakeOverlayScreen()));
         }
-      }
-    });
+      },
+    );
   }
 
   @override
   void dispose() {
-    unawaited(_wakeOverlaySub?.cancel());
     super.dispose();
   }
 
@@ -69,6 +65,8 @@ class _NoryxAppState extends State<NoryxApp> {
     if (_startupError == null) {
       // Non-blocking first-launch copy & manifest registration of APK-bundled offline models.
       unawaited(BundledModelBootstrapper.ensureInstalledInBackground());
+      unawaited(NoryxVoiceAssistantService.instance.loadKwsSensitivity());
+      unawaited(NoryxVoiceAssistantService.instance.refreshDefaultAssistant());
     }
   }
 
