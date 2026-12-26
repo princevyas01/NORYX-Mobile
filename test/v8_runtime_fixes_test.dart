@@ -10,6 +10,7 @@ import 'package:noryx_mobile/core/services/gemini_service.dart';
 import 'package:noryx_mobile/core/services/local_runtime_preferences.dart';
 import 'package:noryx_mobile/core/services/noryx_tts_service.dart';
 import 'package:noryx_mobile/core/services/noryx_voice_assistant_service.dart';
+import 'package:noryx_mobile/core/services/owner_voice_service.dart';
 
 class _FakeStorage implements KeyValueStorage {
   final Map<String, String> values = {};
@@ -165,29 +166,29 @@ void main() {
     expect(fake.deletedKeys, contains('local_runtime_hands_free_quick_call'));
   });
 
-  test('fast offline device TTS defaults on, persists toggles, caches, and recovers corrupt storage', () async {
+  test('fast offline device TTS defaults off (Kokoro natural primary), persists toggles, caches, and recovers corrupt storage', () async {
     final fake = _FakeStorage();
     final prefs = LocalRuntimePreferences.forTesting(fake);
 
-    expect(await prefs.readFastDeviceTts(), isTrue);
+    expect(await prefs.readFastDeviceTts(), isFalse);
     final readsAfterDefault = fake.reads;
-    expect(await prefs.readFastDeviceTts(), isTrue);
+    expect(await prefs.readFastDeviceTts(), isFalse);
     expect(fake.reads, readsAfterDefault);
-
-    await prefs.saveFastDeviceTts(false);
-    expect(await prefs.readFastDeviceTts(forceRefresh: true), isFalse);
 
     await prefs.saveFastDeviceTts(true);
     expect(await prefs.readFastDeviceTts(forceRefresh: true), isTrue);
 
-    fake.corruptKeys.add('local_runtime_fast_device_tts');
+    await prefs.saveFastDeviceTts(false);
+    expect(await prefs.readFastDeviceTts(forceRefresh: true), isFalse);
+
+    fake.corruptKeys.add('local_runtime_fast_device_tts_v2');
     prefs.clearMemoryCache();
-    expect(await prefs.readFastDeviceTts(), isTrue);
-    expect(fake.deletedKeys, contains('local_runtime_fast_device_tts'));
+    expect(await prefs.readFastDeviceTts(), isFalse);
+    expect(fake.deletedKeys, contains('local_runtime_fast_device_tts_v2'));
   });
 
-  test('TTS sanitizer, chunking, and fast-device defaults remain intact', () {
-    expect(NoryxTtsService.instance.fastDeviceTts.value, isTrue);
+  test('TTS sanitizer, tighter natural chunking, and Kokoro-default remain intact', () {
+    expect(NoryxTtsService.instance.fastDeviceTts.value, isFalse);
     expect(
       NoryxTtsService.prepareForSpeech('**Status:** 75% (0.46s < 0.55s) — https://example.com'),
       'Status: 75 percent , link',
@@ -196,20 +197,49 @@ void main() {
       'Battery is healthy at seventy five percent right now, '
       'storage has plenty of free space available on device, '
       'and all offline voice packs are verified.',
-      maxChunkChars: 100,
     );
     expect(chunks.length, greaterThanOrEqualTo(2));
     for (final chunk in chunks) {
-      expect(chunk.length, lessThanOrEqualTo(100));
+      expect(chunk.length, lessThanOrEqualTo(90));
     }
   });
 
-  test('voice endpointing and RMS trim pad avoid clipping short utterances', () {
+  test('voice endpointing, owner threshold, anti-loop guard, and RMS trim pad avoid clipping', () {
+    expect(OwnerVoiceService.minVerifyVoicedSeconds, closeTo(0.35, 1e-6));
     expect(NoryxVoiceAssistantService.debugSpeechRmsThreshold, closeTo(0.007, 1e-6));
     expect(NoryxVoiceAssistantService.debugEndpointMinSpeechMs, equals(500));
     expect(NoryxVoiceAssistantService.debugEndpointSilenceMs, equals(900));
     expect(NoryxVoiceAssistantService.debugCallConfirmSilenceMs, equals(650));
     expect(NoryxVoiceAssistantService.debugMaxCmdSamples, equals(16000 * 8));
+    expect(NoryxVoiceAssistantService.debugPostTtsSuppressMs, equals(1400));
+    expect(NoryxVoiceAssistantService.debugQuietTurnCooldownMs, equals(2500));
+
+    // Silent/too-short wake turn (score <= 0, not explicit PTT) must NEVER speak aloud.
+    expect(
+      NoryxVoiceAssistantService.shouldSpeakOwnerFailure(
+        speakReply: true,
+        isExplicitPtt: false,
+        score: 0.0,
+      ),
+      isFalse,
+    );
+    // Real mismatched speaker (score > 0) or explicit PTT still speaks aloud.
+    expect(
+      NoryxVoiceAssistantService.shouldSpeakOwnerFailure(
+        speakReply: true,
+        isExplicitPtt: false,
+        score: 0.21,
+      ),
+      isTrue,
+    );
+    expect(
+      NoryxVoiceAssistantService.shouldSpeakOwnerFailure(
+        speakReply: true,
+        isExplicitPtt: true,
+        score: 0.0,
+      ),
+      isTrue,
+    );
 
     // Synthesize 200ms soft speech flanked by 300ms silence; trim must retain 250ms head/tail pad.
     final raw = Float32List(12800);
