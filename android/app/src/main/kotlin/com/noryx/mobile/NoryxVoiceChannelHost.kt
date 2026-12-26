@@ -245,7 +245,7 @@ class NoryxVoiceChannelHost private constructor(context: Context) {
             "setTorch" -> setTorch(call, result)
             "playMusic" -> playMusic(call, result)
             "triggerWakeOverlay" -> {
-                val label = call.argument<String>("label") ?: "Hey NORYX"
+                val label = call.argument<String>("label") ?: "Hey Jarvis"
                 triggerWakeOverlay(label)
                 result.success(null)
             }
@@ -623,7 +623,7 @@ class NoryxVoiceChannelHost private constructor(context: Context) {
                 "NORYX Wake Overlay",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Shows the NORYX wake prompt when Hey NORYX is detected"
+                description = "Shows the NORYX wake prompt when Hey Jarvis is detected"
                 setSound(null, null)
                 enableVibration(true)
             }
