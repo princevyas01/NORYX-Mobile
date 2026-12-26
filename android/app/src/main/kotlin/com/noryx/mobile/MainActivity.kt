@@ -158,7 +158,42 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(null)
                     }
                     "openBatterySettings" -> {
-                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        val alreadyIgnoring = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                            runCatching { power.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !alreadyIgnoring) {
+                            runCatching {
+                                startActivity(
+                                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                        .setData(Uri.parse("package:$packageName"))
+                                )
+                            }.onFailure {
+                                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }
+                        } else {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                        result.success(null)
+                    }
+                    "openExactAlarmSettings" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            runCatching {
+                                startActivity(
+                                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+                                        .setData(Uri.parse("package:$packageName"))
+                                )
+                            }.onFailure {
+                                startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                        .setData(Uri.parse("package:$packageName"))
+                                )
+                            }
+                        } else {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                    .setData(Uri.parse("package:$packageName"))
+                            )
+                        }
                         result.success(null)
                     }
                     "openAssistantSettings" -> {
@@ -176,6 +211,22 @@ class MainActivity : FlutterFragmentActivity() {
                                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                                     .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
                             )
+                        }
+                        result.success(null)
+                    }
+                    "openOverlaySettings" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            runCatching {
+                                startActivity(
+                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                                        .setData(Uri.parse("package:$packageName"))
+                                )
+                            }.onFailure {
+                                startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                        .setData(Uri.parse("package:$packageName"))
+                                )
+                            }
                         }
                         result.success(null)
                     }
@@ -664,9 +715,20 @@ class MainActivity : FlutterFragmentActivity() {
         val ignoringBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching { power.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
         } else true
+        val canExactAlarms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val alarms = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            runCatching { alarms.canScheduleExactAlarms() }.getOrDefault(false)
+        } else true
+        val accessibilityOn = NoryxAccessibilityService.instance != null
+        val canDrawOverlays = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+        } else true
         return mapOf(
             "canUseFullScreenIntent" to canFullScreen,
             "ignoringBatteryOptimizations" to ignoringBattery,
+            "canScheduleExactAlarms" to canExactAlarms,
+            "accessibilityEnabled" to accessibilityOn,
+            "canDrawOverlays" to canDrawOverlays,
         )
     }
 
@@ -958,7 +1020,9 @@ class MainActivity : FlutterFragmentActivity() {
         manager.notify(wakeNotificationId, notification)
         if (!activityResumed) {
             VoiceCaptureService.updateArmedStatusNotification(this, "NORYX listening", label)
-            if (canFullScreen || (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true) {
+            val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+            if (canOverlay || canFullScreen || (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true) {
                 runCatching { startActivity(wakeIntent) }
             }
         }
