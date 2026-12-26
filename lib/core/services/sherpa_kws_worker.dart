@@ -23,6 +23,8 @@ class SherpaKwsWorker {
   Future<void>? _stopOperation;
   int _pendingFrames = 0;
   int _nextFrameSequence = 0;
+  int _framesProcessedByKws = 0;
+  int _wakeHits = 0;
   final Set<int> _outstandingSequences = <int>{};
   bool _stopping = false;
   bool _disposed = false;
@@ -30,6 +32,8 @@ class SherpaKwsWorker {
   Stream<String> get detections => _detections.stream;
   bool get isRunning => _isolate != null && _commands != null && !_stopping && !_disposed;
   int get pendingFrames => _pendingFrames;
+  int get framesProcessedByKws => _framesProcessedByKws;
+  int get wakeHits => _wakeHits;
 
   Future<void> start(KwsModelPack pack) async {
     if (_disposed) throw StateError('KWS worker has already been disposed.');
@@ -37,6 +41,8 @@ class SherpaKwsWorker {
     _stopping = false;
     _pendingFrames = 0;
     _nextFrameSequence = 0;
+    _framesProcessedByKws = 0;
+    _wakeHits = 0;
     _outstandingSequences.clear();
     _ready = Completer<void>();
     _exited = Completer<void>();
@@ -114,9 +120,21 @@ class SherpaKwsWorker {
             _detections.addError(StateError('KWS worker returned an invalid audio-frame acknowledgement.'));
           }
         }
+        final processed = message['processed'];
+        if (processed is int) {
+          _framesProcessedByKws = processed;
+        } else {
+          _framesProcessedByKws++;
+        }
         _pendingFrames = _outstandingSequences.length;
         break;
       case 'wake':
+        final hits = message['wakeHits'];
+        if (hits is int) {
+          _wakeHits = hits;
+        } else {
+          _wakeHits++;
+        }
         final keyword = message['keyword'];
         if (keyword is String && keyword.trim().isNotEmpty && !_detections.isClosed) {
           _detections.add(keyword.trim());
@@ -236,6 +254,8 @@ Future<void> sherpaKwsWorkerMain(Map<String, Object?> args) async {
       ),
     );
     final stopOnWake = args['stopOnWake'] != false;
+    var framesProcessedByKws = 0;
+    var wakeHits = 0;
     stream = spotter.createStream();
     events.send({'type': 'ready', 'commandPort': commands.sendPort});
 
@@ -259,12 +279,14 @@ Future<void> sherpaKwsWorkerMain(Map<String, Object?> args) async {
           final keyword = spotter.getResult(stream).keyword.trim();
           if (keyword.isNotEmpty) {
             spotter.reset(stream);
-            events.send({'type': 'wake', 'keyword': keyword});
+            wakeHits++;
+            events.send({'type': 'wake', 'keyword': keyword, 'wakeHits': wakeHits});
             wakeDetected = true;
             break;
           }
         }
-        events.send({'type': 'ack', 'sequence': sequence});
+        framesProcessedByKws++;
+        events.send({'type': 'ack', 'sequence': sequence, 'processed': framesProcessedByKws});
         // For diagnostic tests, close immediately at the first wake hit.
         // Continuous assistant mode keeps the lightweight KWS worker alive
         // across turns while the main isolate captures/processes the command.
