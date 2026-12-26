@@ -33,7 +33,7 @@ class KwsModelPack {
   static const int maxTextBytes = 2 * 1024 * 1024;
   static const int maxTotalBytes = 192 * 1024 * 1024;
   static const int maxKeywordFileCharacters = 16 * 1024;
-  static const int maxKeywordLines = 32;
+  static const int maxKeywordLines = 64;
   static const int maxTokenCount = 250_000;
 
   /// Known `-mobile` static-shape encoder that triggers an uncatchable C++
