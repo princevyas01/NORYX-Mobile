@@ -253,6 +253,11 @@ class NoryxVoiceChannelHost private constructor(context: Context) {
                 dismissWakeOverlay()
                 result.success(null)
             }
+            "cancelWakeNotification" -> {
+                val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.cancel(wakeNotificationId)
+                result.success(null)
+            }
             "updateOverlayState" -> {
                 val state = call.argument<String>("state")?.trim().orEmpty().ifEmpty { "listening" }
                 val text = call.argument<String>("text").orEmpty()
@@ -586,23 +591,23 @@ class NoryxVoiceChannelHost private constructor(context: Context) {
         }
 
         // Locked / screen-off -> notification + full-screen intent path (NO Keyguard bypass).
+        val isInteractiveBefore = (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
         applyLockScreenWakeFlags(true)
         wakeScreenBriefly(4_000L)
         emitWakeOverlay(label)
         val wakeIntent = postWakeHeadsUpNotification(manager, label, useFullScreenIntent = true)
         Log.i(TAG, "triggerWakeOverlay notifPosted id=$wakeNotificationId canFullScreen=$canFullScreen")
         VoiceCaptureService.updateArmedStatusNotification(appContext, "NORYX listening", label)
-        val isInteractiveNow = (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
-        if (canFullScreen || canOverlay || isInteractiveNow) {
+        if (canFullScreen || canOverlay || isInteractiveBefore) {
             val res = runCatching { startActivityCompat(wakeIntent) }
             Log.i(
                 TAG,
-                "triggerWakeOverlay startActivity attempted=true ok=${res.isSuccess} err=${res.exceptionOrNull()?.javaClass?.simpleName} canOverlay=$canOverlay canFullScreen=$canFullScreen isInteractive=$isInteractiveNow"
+                "triggerWakeOverlay startActivity attempted=true ok=${res.isSuccess} err=${res.exceptionOrNull()?.javaClass?.simpleName} canOverlay=$canOverlay canFullScreen=$canFullScreen isInteractiveBefore=$isInteractiveBefore"
             )
         } else {
             Log.i(
                 TAG,
-                "triggerWakeOverlay startActivity attempted=false canOverlay=$canOverlay canFullScreen=$canFullScreen isInteractive=$isInteractiveNow"
+                "triggerWakeOverlay startActivity attempted=false canOverlay=$canOverlay canFullScreen=$canFullScreen isInteractiveBefore=$isInteractiveBefore"
             )
         }
     }
