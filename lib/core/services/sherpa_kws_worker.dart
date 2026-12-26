@@ -230,8 +230,8 @@ Future<void> sherpaKwsWorkerMain(Map<String, Object?> args) async {
         model: model,
         maxActivePaths: 4,
         numTrailingBlanks: 1,
-        keywordsScore: 1.2,
-        keywordsThreshold: 0.22,
+        keywordsScore: 1.6,
+        keywordsThreshold: 0.16,
         keywordsFile: args['keywords']! as String,
       ),
     );
