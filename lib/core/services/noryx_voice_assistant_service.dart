@@ -116,6 +116,7 @@ class _WarmAsrWorker {
   ReceivePort? _events;
   StreamSubscription<Object?>? _eventSub;
   Completer<void>? _ready;
+  Completer<void>? _exited;
   Completer<String>? _pendingDecode;
   String? _loadedKey;
   Timer? _idleTimer;
@@ -167,8 +168,10 @@ class _WarmAsrWorker {
     final events = ReceivePort();
     _events = events;
     _ready = Completer<void>();
+    _exited = Completer<void>();
     _eventSub = events.listen((msg) {
       if (msg == null) {
+        if (!(_exited?.isCompleted ?? true)) _exited!.complete();
         if (!(_ready?.isCompleted ?? true)) {
           _ready!.completeError(StateError('ASR isolate exited unexpectedly.'));
         }
@@ -231,15 +234,27 @@ class _WarmAsrWorker {
     _idleTimer?.cancel();
     _idleTimer = null;
     final cmd = _commands;
+    final iso = _isolate;
+    final exited = _exited;
     _commands = null;
     _loadedKey = null;
-    if (cmd != null) {
-      try { cmd.send('stop'); } catch (_) {}
-    }
-    final iso = _isolate;
     _isolate = null;
     if (iso != null) {
-      iso.kill(priority: Isolate.immediate);
+      // Wait for graceful shutdown so finally { vad?.free(); recognizer?.free(); }
+      // always frees native ONNX C++ heap instead of leaking ~300 MB per cycle.
+      if (cmd != null) {
+        try { cmd.send('stop'); } catch (_) {}
+      }
+      if (exited != null && !exited.isCompleted) {
+        try {
+          await exited.future.timeout(const Duration(seconds: 4));
+        } on TimeoutException {
+          iso.kill(priority: Isolate.immediate);
+          try {
+            await exited.future.timeout(const Duration(seconds: 2));
+          } catch (_) {}
+        }
+      }
     }
     await _eventSub?.cancel();
     _eventSub = null;
@@ -250,6 +265,7 @@ class _WarmAsrWorker {
     }
     _pendingDecode = null;
     _ready = null;
+    _exited = null;
   }
 }
 
@@ -1470,11 +1486,11 @@ class NoryxVoiceAssistantService {
     }
 
     // Stage 2 (reliable real-mic backup): capture voiced segments using the
-    // real measured noise floor and verify "Hey Jarvis" via Whisper Distil-Small EN
-    // whenever the tiny 5 MB KWS misses a real accent/room mic utterance.
+    // real measured noise floor (RMX3853 fan floor ~0.022-0.026, speech ~0.09+)
+    // and verify "Hey Jarvis" via Whisper Distil-Small EN.
     if (!_processingTurn && !_capturingCommand) {
       final now = DateTime.now();
-      final wakeSegTh = math.max(0.022, _ambientRmsEma * 2.3).clamp(0.022, 0.065);
+      final wakeSegTh = math.max(0.045, _ambientRmsEma * 2.5).clamp(0.045, 0.11);
       if (!_wakeSegActive) {
         if (rms >= wakeSegTh) {
           _wakeSegVoicedStreak++;
@@ -1662,8 +1678,9 @@ class NoryxVoiceAssistantService {
       sw.stop();
       if (gen != _turnGeneration || !isArmed.value) return;
       final matched = hasJarvisWakePhrase(raw);
-      unawaited(_bridge.logVoiceDiag('wake_check matched=$matched ms=${sw.elapsedMilliseconds} bg=$inBg'));
+      unawaited(_bridge.logVoiceDiag('wake_check matched=$matched chars=${raw.trim().length} ms=${sw.elapsedMilliseconds} bg=$inBg'));
       if (!matched) {
+        _suppressKwsUntil = DateTime.now().add(const Duration(milliseconds: 1200));
         if (inBg) {
           await _whisper.unload();
         }
