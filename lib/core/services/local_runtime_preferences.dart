@@ -9,19 +9,19 @@ import '../models/noryx_state.dart';
 enum KwsSensitivity {
   strict(
     label: 'Strict',
-    keywordsThreshold: 0.20,
+    keywordsThreshold: 0.25,
     keywordsScore: 1.4,
     maxActivePaths: 6,
   ),
   balanced(
     label: 'Balanced',
-    keywordsThreshold: 0.14,
+    keywordsThreshold: 0.18,
     keywordsScore: 1.8,
     maxActivePaths: 6,
   ),
   sensitive(
     label: 'Sensitive',
-    keywordsThreshold: 0.10,
+    keywordsThreshold: 0.12,
     keywordsScore: 2.2,
     maxActivePaths: 6,
   );
