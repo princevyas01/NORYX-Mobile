@@ -84,16 +84,21 @@ class _WakeOverlayScreenState extends State<WakeOverlayScreen> {
               ),
               const SizedBox(height: 24),
               ValueListenableBuilder<String>(
-                valueListenable: voice.statusText,
-                builder: (_, status, _) => Text(
-                  status,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Color(0xFFFFD88A),
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    height: 1.4,
-                  ),
+                valueListenable: voice.lastReply,
+                builder: (_, reply, _) => ValueListenableBuilder<String>(
+                  valueListenable: voice.statusText,
+                  builder: (_, status, _) => (status.isEmpty || (reply.isNotEmpty && reply == status))
+                      ? const SizedBox.shrink()
+                      : Text(
+                          status,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Color(0xFFFFD88A),
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            height: 1.4,
+                          ),
+                        ),
                 ),
               ),
               const SizedBox(height: 12),
