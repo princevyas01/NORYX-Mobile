@@ -109,7 +109,7 @@ class _WarmTtsWorker {
     _pendingSynth = completer;
     cmd.send({'type': 'synth', 'text': text, 'speed': speed, 'sid': sid});
     try {
-      return await completer.future.timeout(const Duration(seconds: 18));
+      return await completer.future.timeout(const Duration(seconds: 35));
     } finally {
       _pendingSynth = null;
       _idleTimer?.cancel();
@@ -186,7 +186,7 @@ class _WarmTtsWorker {
       onExit: events.sendPort,
       debugName: 'NORYX-TTS',
     );
-    await _ready!.future.timeout(const Duration(seconds: 15));
+    await _ready!.future.timeout(const Duration(seconds: 30));
   }
 
   Future<void> unload() async {
@@ -616,11 +616,13 @@ class NoryxTtsService {
               }
             }
             if (playedAny) {
+              unawaited(_bridge.logVoiceDiag('tts engine=$label ok=true ms=${speakWatch.elapsedMilliseconds}'));
               return TtsSpeakResult(spoken: true, engineLabel: label);
             }
             neuralError ??= 'Neural TTS (${desc.id}) returned empty audio.';
           } catch (e) {
             neuralError = 'Neural TTS (${desc.id}) failed: $e';
+            unawaited(_bridge.logVoiceDiag('tts engine=kokoro ok=false err=${e.runtimeType}'));
           }
         }
       }
@@ -632,6 +634,9 @@ class NoryxTtsService {
       // 3. Strictly offline Android TextToSpeech fallback when Studio mode fails
       //    (!isNetworkConnectionRequired ONLY).
       if (!triedDeviceTts) {
+        final rawErr = (neuralError ?? 'none').replaceAll('\n', ' ');
+        final shortErr = rawErr.length > 80 ? rawErr.substring(0, 80) : rawErr;
+        unawaited(_bridge.logVoiceDiag('tts fallback=device_offline neuralErr=$shortErr'));
         final fallbackResult = await tryOfflineDeviceTts();
         if (fallbackResult != null) return fallbackResult;
       }
